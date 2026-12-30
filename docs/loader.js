@@ -1,10 +1,10 @@
 // Loads the compressed village bundle from small base64 parts and starts the app.
 (async () => {
-  const parts = ['00', '01', '02'];
+  const parts = ['00', '01', '02', '03', '04', '05'];
   let b64 = '';
   for (const part of parts) {
-    const res = await fetch(`./app-part-${part}.b64`);
-    if (!res.ok) throw new Error(`Could not load app-part-${part}.b64 (${res.status})`);
+    const res = await fetch(`./bundle-${part}.b64`);
+    if (!res.ok) throw new Error(`Could not load bundle-${part}.b64 (${res.status})`);
     b64 += (await res.text()).replace(/\s+/g, '');
   }
   const bin = atob(b64);
