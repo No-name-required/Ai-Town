@@ -1,0 +1,736 @@
+import React, { useMemo, useState } from 'react';
+import './index.css';
+import { ROLES, TOPICS, SHIRT_QUOTES, makeAgents, buildAreas, fmt, money } from './data.js';
+import { PROVIDERS, ROLE_PERSONAS, askAgent, escapeHtml } from './brain.js';
+import { LS_KEY, rand, pick, roleOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout } from './store.js';
+import { Stat, TownMap, AgentDrawer, AreasPanel, AreaDrawer, HallModal, BrainPanel, AddAgentModal } from './components.jsx';
+
+// Top-level guard: if anything in the village throws while rendering, show a
+// friendly recovery screen (reload / start a fresh town) instead of a blank page.
+class ErrorBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { error: null }; }
+  static getDerivedStateFromError(error) { return { error }; }
+  componentDidCatch(error, info) { console.error('Village crashed:', error, info); }
+  resetTown() {
+    try { localStorage.removeItem(LS_KEY); sessionStorage.removeItem('ai-village-keys'); } catch {}
+    window.location.reload();
+  }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="crash-screen">
+        <h1>🏡 Oops — the village hit a snag</h1>
+        <p>Something in your saved town confused the app ({String(this.state.error.message || this.state.error)}).</p>
+        <p>Reloading usually fixes it. If not, start a fresh town — your saved village on this device will be cleared.</p>
+        <div className="crash-actions">
+          <button className="btn" onClick={() => window.location.reload()}>Reload the village</button>
+          <button className="btn ghost" onClick={() => this.resetTown()}>Reset saved town & reload</button>
+        </div>
+      </div>
+    );
+  }
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <Village />
+    </ErrorBoundary>
+  );
+}
+
+function Village() {
+  const [town, setTown] = useState(() => {
+    const s = loadState();
+    // De-duplicate any legacy/duplicate names from older saves
+    const seen = new Set();
+    s.agents.forEach(a => {
+      if (seen.has(a.name) || /^Agent \d+$/.test(a.name) || /^Amos/.test(a.name)) {
+        const pool = ['Wren','Otto','Mabel','Iris','Felix','Ruby','Hana','Cyrus','Tess','Amos','Opal','Derek','Nadia','Silas','Vera','Emil','Karl','Faye','Rocco','Inez','Bram','Lotte','Yuki','Pavel','Maren','Dario','Sable','Oren','Tilda','Jasper','Noel','Alba'];
+        let k = 0;
+        while (seen.has(pool[k % pool.length])) k++;
+        a.name = pool[k % pool.length];
+      }
+      seen.add(a.name);
+    });
+    s.agents = layout(s.agents, s.areas);
+    return s;
+  });
+  const [selectedId, setSelectedId] = useState(null);
+  const [selectedAreaId, setSelectedAreaId] = useState(null);
+  const [showHall, setShowHall] = useState(false);
+  const [directive, setDirective] = useState('');
+  const [reporting, setReporting] = useState(() => new Set());
+  const [toast, setToast] = useState('');
+  const [showAdd, setShowAdd] = useState(false);
+  const liveBusy = React.useRef(new Set());
+  const townRef = React.useRef(town);
+  townRef.current = town;
+
+  React.useEffect(() => {
+    try {
+      // Persist the town WITHOUT keys, except agents the user ticked "Remember".
+      const remember = {};
+      const agents = town.agents.map(a => {
+        if (a.cfg) {
+          if (a.cfg.remember) remember[a.id] = a.cfg;
+          else { try { const m = JSON.parse(sessionStorage.getItem('ai-village-keys') || '{}'); m[a.id] = a.cfg; sessionStorage.setItem('ai-village-keys', JSON.stringify(m)); } catch {} }
+          return a.cfg.remember ? a : { ...a, cfg: null };
+        }
+        return a;
+      });
+      localStorage.setItem(LS_KEY, JSON.stringify({ ...town, agents }));
+    } catch {}
+  }, [town]);
+
+  const stats = useMemo(() => ({
+    agents: town.agents.length,
+    working: town.agents.filter(a => a.status === 'working').length,
+    live: town.agents.filter(a => brainReady(a)).length,
+    areas: (town.areas || []).length,
+    reports: (town.areas || []).reduce((n, a) => n + (a.reports?.length || 0), 0),
+  }), [town]);
+
+  const selected = town.agents.find(a => a.id === selectedId) || null;
+  const selectedArea = (town.areas || []).find(a => a.id === selectedAreaId) || null;
+  const areaOf = (agent) => (town.areas || []).find(ar => ar.id === (agent?.areaId || '')) || null;
+
+  function pushFeed(t, text, kind = 'info') {
+    return { id: Date.now() + Math.random(), t, text, kind };
+  }
+
+  // ── one simulation tick (called by the clock) ─────────────────────────────
+  function tick(prev) {
+    if (!prev.running) return prev;
+    let s = { ...prev, agents: prev.agents.map(a => ({ ...a })), areas: (prev.areas || []).map(a => ({ ...a, memberIds: [...(a.memberIds || [])], reports: [...(a.reports || [])] })), feed: [...prev.feed], shirtsList: [...prev.shirtsList], ledger: [...prev.ledger], xfers: [...prev.xfers] };
+
+    // sleep / wake
+    if (s.sleeping) {
+      s.sleepLeft -= 1;
+      s.agents.forEach(a => { a.status = 'resting'; a.currentTask = 'Sleeping — token limit reached'; });
+      if (s.sleepLeft <= 0) {
+        s.sleeping = false;
+        s.tokensLeft = s.tokenBudget;
+        s.hour = 9;
+        s.day += 1;
+        s.feed.unshift(pushFeed(`Day ${s.day}`, `☀️ The town wakes up — tokens refilled. Day ${s.day} begins.`, 'wake'));
+        s.agents.forEach(a => { a.status = 'idle'; a.currentTask = null; });
+      }
+      s.feed = s.feed.slice(0, 60);
+      return s;
+    }
+
+    s.hour += 1;
+    if (s.hour >= 18 || s.tokensLeft <= 0) {
+      s.sleeping = true; s.sleepLeft = 3;
+      s.feed.unshift(pushFeed(`Day ${s.day} · ${s.hour}:00`, '🌙 Token / hour limit reached — the whole town goes to sleep.', 'sleep'));
+      s.feed = s.feed.slice(0, 60);
+      return s;
+    }
+
+    const stamp = `Day ${s.day} · ${s.hour}:00`;
+    const spendTokens = (n, agent) => {
+      const used = Math.min(n, Math.max(s.tokensLeft, 0));
+      s.tokensLeft -= used; s.tokensUsed += used;
+      if (agent) agent.tokens += used;
+      return used;
+    };
+    const addFeed = (text, kind) => s.feed.unshift(pushFeed(stamp, text, kind));
+    const mine = (roleId) => s.agents.filter(a => a.roleId === roleId);
+
+    // everyone idles down a touch
+    s.agents.forEach(a => { if (a.status === 'working' && Math.random() < 0.4) { a.status = 'idle'; a.currentTask = null; } });
+
+    // 1) Research → finds a topic
+    const researcher = pick(mine('research'));
+    if (researcher) {
+      const topic = pick(TOPICS);
+      researcher.status = 'working'; researcher.currentTask = `Researching: ${topic.t}`;
+      spendTokens(Math.round(rand(800, 2400)), researcher);
+      addFeed(`🔍 <b>${researcher.name}</b> (Research) found a trend: ${topic.t}`, 'research');
+      s._topic = topic;
+    }
+    const topic = s._topic || pick(TOPICS);
+
+    // 2) Writer drafts, Creator posts — more views if agents are autonomous & skilled
+    const writer = pick(mine('writer'));
+    const creator = pick(mine('creator')) || pick(s.agents);
+    if (writer && creator && creator !== writer) {
+      writer.status = 'working'; writer.currentTask = `Drafting hook for “${topic.t}”`;
+      creator.status = 'working'; creator.currentTask = `Posting: ${topic.t}`;
+      spendTokens(Math.round(rand(600, 1800)), writer);
+      spendTokens(Math.round(rand(900, 2600)), creator);
+
+      const viral = Math.random() < 0.12;
+      const views = viral ? Math.round(rand(9000, 22000)) : Math.round(rand(120, 2600) * (0.6 + s.autonomy / 100));
+      creator.posts += 1; creator.views += views;
+      s.posts += 1; s.views += views;
+      addFeed(`🎬 <b>${creator.name}</b> posted “${topic.t}” — <b>${fmt(views)} views</b>${viral ? ' 🔥 SEMI-VIRAL!' : ''}`, viral ? 'viral' : 'post');
+
+      // occasional merch from a popular post
+      if (views > 4000 && Math.random() < 0.65) {
+        const merch = pick(mine('merch'));
+        if (merch) {
+          const quote = pick(SHIRT_QUOTES);
+          const shirt = { id: Date.now() + Math.random(), quote, topic: topic.t, views, price: 24, by: merch.name, sold: 0 };
+          s.shirtsList.unshift(shirt);
+          merch.status = 'working'; merch.currentTask = `Designing shirt: “${quote}”`;
+          spendTokens(Math.round(rand(700, 2000)), merch);
+          addFeed(`👕 <b>${merch.name}</b> (Merch Studio) turned that post into a shirt: “${quote}”`, 'merch');
+        }
+      }
+    }
+
+    // 3) Agents message each other (the glowing lines)
+    if (Math.random() < 0.8 && s.agents.length > 2) {
+      const a = pick(s.agents), b = pick(s.agents);
+      if (a && b && a.id !== b.id) {
+        a.status = 'messaging'; a.currentTask = `Messaging ${b.name}`;
+        spendTokens(Math.round(rand(200, 700)), a);
+        s.xfers.unshift({ id: Date.now() + Math.random(), from: a.id, to: b.id, at: Date.now() });
+        const lines = ['sent the draft over', 'needs the hook shortened', 'approved — posting at noon', 'found a better angle', 'can you check the numbers?'];
+        addFeed(`💬 <b>${a.name}</b> → <b>${b.name}</b>: “${pick(lines)}”`, 'msg');
+      }
+    }
+
+    // 4) Manager coordinates; Ads may spend (capped)
+    const mgr = pick(mine('manager'));
+    if (mgr && Math.random() < 0.5) {
+      mgr.status = 'working'; mgr.currentTask = 'Coordinating the town';
+      spendTokens(Math.round(rand(300, 900)), mgr);
+      addFeed(`🧭 <b>${mgr.name}</b> (Manager) reassigned 3 tasks to hit the $${fmt(s.goal)} goal.`, 'mgr');
+    }
+    const adAgent = pick(mine('ads'));
+    if (adAgent && s.adSpent < s.adBudget && Math.random() < 0.35) {
+      const amt = Math.min(Math.round(rand(3, 12)), s.adBudget - s.adSpent, Math.max(s.cardLimit - s.spent, 0));
+      if (amt > 0) {
+        const boost = Math.round(rand(800, 5000));
+        adAgent.status = 'working'; adAgent.currentTask = `Boosting a post (+${fmt(boost)} views)`;
+        s.adSpent += amt; s.spent += amt; s.balance -= amt; s.views += boost;
+        s.ledger.unshift({ id: Date.now() + Math.random(), text: `Ad spend by ${adAgent.name} — $${amt} (cap $${s.adBudget})`, amt: -amt, stamp });
+        addFeed(`📣 <b>${adAgent.name}</b> spent <b>$${amt}</b> on ads → +${fmt(boost)} views. Budget $${s.adSpent}/$${s.adBudget}.`, 'ads');
+      }
+    }
+
+    // 5) Shirt sales → Penny (Bank) records revenue
+    if (s.shirtsList.length && Math.random() < 0.45) {
+      const shirt = pick(s.shirtsList);
+      const qty = Math.random() < 0.15 ? 3 : 1;
+      const gained = qty * shirt.price;
+      shirt.sold += qty;
+      s.shirtSales += qty; s.revenue += gained; s.balance += gained;
+      const penny = mine('bank')[0] || pick(s.agents);
+      if (penny) { penny.earned += gained; penny.status = 'working'; penny.currentTask = `Banked $${gained} from merch sales`; spendTokens(300, penny); }
+      s.ledger.unshift({ id: Date.now() + Math.random(), text: `${qty} × “${shirt.quote}” sold`, amt: gained, stamp });
+      addFeed(`💰 Penny (Bank) banked <b>$${gained}</b> — “${shirt.quote}” sold ${qty}.`, 'money');
+    }
+
+    // moods drift
+    s.agents.forEach(a => { a.mood = Math.max(10, Math.min(100, a.mood + Math.round(rand(-4, 5)))); });
+
+    // 6) Areas work their own tasks; sometimes a leader reports to the Town Hall
+    {
+      const areaOfAgent = (ag) => s.areas.find(ar => ar.id === ag.areaId);
+      const byIdNow = new Map(s.agents.map(a => [a.id, a]));
+      // a random member works on their area task
+      const worker = pick(s.agents);
+      const wArea = worker ? areaOfAgent(worker) : null;
+      if (worker && wArea && wArea.task) {
+        worker.status = 'working';
+        worker.currentTask = `${wArea.name}: ${wArea.task}`;
+        spendTokens(Math.round(rand(400, 1400)), worker);
+        if (Math.random() < 0.45) {
+          addFeed(`🏘️ <b>${worker.name}</b> (${wArea.name}) is on their area task: “${escapeHtmlLite(wArea.task)}”`, 'area');
+        }
+      }
+      // neighbours chat inside the area now and then
+      if (s.areas.length && Math.random() < 0.6) {
+        const ar = pick(s.areas);
+        const members = (ar.memberIds || []).map(id => byIdNow.get(id)).filter(Boolean);
+        if (members.length > 1) {
+          const a = pick(members); let b = pick(members);
+          if (a && b && b.id === a.id) b = members.find(m => m.id !== a.id);
+          if (a && b) {
+            a.status = 'messaging'; a.currentTask = `Planning with ${b.name} (${ar.name})`;
+            spendTokens(Math.round(rand(150, 500)), a);
+            s.xfers.unshift({ id: Date.now() + Math.random(), from: a.id, to: b.id, at: Date.now() });
+            addFeed(`🏘️ ${ar.name}: <b>${a.name}</b> → <b>${b.name}</b> “on the ${escapeHtmlLite((ar.task || 'their area task').slice(0, 40))}…”`, 'area');
+          }
+        }
+      }
+      // leaders report to the Town Hall
+      if (s.areas.length && Math.random() < 0.28) {
+        // live-AI leaders file their own reports via the live effect — skip here
+        const simAreas = s.areas.filter(x => {
+          const ld = byIdNow.get(x.leaderId) || (x.memberIds || []).map(id => byIdNow.get(id)).filter(Boolean)[0];
+          return ld && !brainReady(ld);
+        });
+        const ar = simAreas.length ? pick(simAreas) : null;
+        const leader = ar ? (byIdNow.get(ar.leaderId) || (ar.memberIds || []).map(id => byIdNow.get(id)).filter(Boolean)[0]) : null;
+        if (leader) {
+          const members = (ar.memberIds || []).map(id => byIdNow.get(id)).filter(Boolean);
+          const views = members.reduce((n, m) => n + (m.views || 0), 0);
+          const posts = members.reduce((n, m) => n + (m.posts || 0), 0);
+          const templates = [
+            `${ar.name} update: ${posts} posts and ${fmt(views)} views so far on “${ar.task}”.`,
+            `${ar.name} reports: ${pick(['steady progress', 'morale is high', 'a breakthrough today', 'budget healthy, work flowing', 'one post is taking off'])} — still on “${ar.task}”.`,
+            `${ar.name} to the Hall: ${members.map(m => firstName(m.name)).join(', ')} are aligned on “${ar.task || 'their task'}”.`,
+          ];
+          const note = pick(templates);
+          ar.note = note;
+          ar.lastReportAt = stamp;
+          ar.reports.unshift({ id: Date.now() + Math.random(), from: leader.id, fromName: leader.name, text: note, stamp });
+          ar.reports = ar.reports.slice(0, 20);
+          leader.status = 'messaging';
+          leader.currentTask = `Reported to Town Hall (${ar.name})`;
+          spendTokens(Math.round(rand(200, 600)), leader);
+          s.xfers.unshift({ id: Date.now() + Math.random(), from: leader.id, to: '__hall__', at: Date.now() });
+          addFeed(`🏛️ <b>${leader.name}</b> (${ar.name}) reported to the Town Hall: “${escapeHtmlLite(note)}”`, 'report');
+        }
+      }
+    }
+
+    s.feed = s.feed.slice(0, 60);
+    s.ledger = s.ledger.slice(0, 30);
+    s.xfers = s.xfers.slice(0, 40);
+    // keep any async live outputs that landed during this tick
+    if (prev._liveOut) s._liveOut = prev._liveOut;
+    delete s._topic;
+    return s;
+  }
+
+  // ── live AI: occasionally ask a connected agent's real model to do its job ──
+  // Runs outside the tick; results merge into the next render, and any failure
+  // quietly falls back to the simulated villager so the town never stalls.
+  React.useEffect(() => {
+    const id = setInterval(async () => {
+      const t = townRef.current;
+      if (!t || !t.running || t.sleeping) return;
+      const live = t.agents.filter(a => brainReady(a) && !liveBusy.current.has(a.id));
+      if (!live.length) return;
+      const agent = pick(live);
+      liveBusy.current.add(agent.id);
+      try {
+        const jobs = {
+          research: 'Give me ONE short trendy topic a tiny AI village could post about today, under 12 words. Reply with just the topic.',
+          writer: `Write ONE punchy social-media hook (under 25 words) about: ${pick(TOPICS).t}. Reply with just the hook.`,
+          creator: `Invent ONE short social post idea (under 25 words) for a tiny AI village trying to earn money. Reply with just the post.`,
+          merch: 'Invent ONE funny short T-shirt slogan (under 8 words, ALL CAPS) for a tiny AI village. Reply with just the slogan.',
+          ads: 'Write ONE one-line ad hook for a T-shirt from a tiny AI village. Reply with just the hook.',
+          manager: 'In ONE sentence, tell a tiny AI village of 30 agents how to focus today to earn their first $1,000.',
+          bank: 'In ONE short sentence, explain to a tiny AI village why tracking every dollar in the ledger matters.',
+        };
+        const prompt = jobs[agent.roleId] || jobs.creator;
+        const { text, tokens } = await askAgent({ ...agent.cfg, roleId: agent.roleId, name: agent.name }, prompt);
+        const clean = (text || '').replace(/^["“]|["”].*$/g, '').trim().slice(0, 220);
+        if (!clean) return;
+        const used = tokens > 0 ? tokens : Math.round(clean.length * 1.3);
+        setTown(prev => {
+          const s = { ...prev, agents: prev.agents.map(a => ({ ...a })), feed: [...prev.feed], shirtsList: prev.shirtsList.map(x => ({ ...x })), tokensLeft: Math.max(0, prev.tokensLeft - used), tokensUsed: prev.tokensUsed + used };
+          const me = s.agents.find(a => a.id === agent.id);
+          if (!me) return prev;
+          me.status = 'working'; me.lastOutput = clean; me.tokens += used;
+          me.currentTask = clean.length > 64 ? clean.slice(0, 64) + '…' : clean;
+          const stamp = `Day ${s.day} · ${s.hour}:00`;
+          const emoji = roleOf(me.roleId).emoji;
+          s.feed.unshift(pushFeed(stamp, `${emoji} <b>${escapeHtml(me.name)}</b> ${isDemo(me) ? '(demo brain)' : '(live AI)'} said: “${escapeHtml(clean)}”`, 'live'));
+          if (me.roleId === 'merch') {
+            s.shirtsList.unshift({ id: Date.now() + Math.random(), quote: clean.toUpperCase().slice(0, 60), topic: 'a live-AI idea', views: Math.round(rand(2000, 9000)), price: 24, by: me.name, sold: 0 });
+          }
+          if (me.roleId === 'creator' || me.roleId === 'writer') {
+            const v = Math.round(rand(300, 6000) * (0.6 + s.autonomy / 100));
+            me.posts += 1; me.views += v; s.posts += 1; s.views += v;
+          }
+          s.feed = s.feed.slice(0, 60);
+          return s;
+        });
+      } catch (e) {
+        setTown(prev => {
+          const s = { ...prev, agents: prev.agents.map(a => ({ ...a })), feed: [...prev.feed] };
+          const me = s.agents.find(a => a.id === agent.id);
+          if (me) { me.lastOutput = `⚠️ Live call failed (${e.message}) — fell back to simulated villager.`; }
+          s.feed.unshift(pushFeed(`Day ${prev.day} · ${prev.hour}:00`, `🤖 <b>${escapeHtml(agent.name)}</b>'s live brain hiccuped: ${escapeHtml(e.message)} — simulated villager took over.`, 'liveerr'));
+          s.feed = s.feed.slice(0, 60);
+          return s;
+        });
+      } finally {
+        liveBusy.current.delete(agent.id);
+      }
+    }, 4500);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── live-AI leaders occasionally file a real report to the Town Hall ──────
+  React.useEffect(() => {
+    const id = setInterval(async () => {
+      const t = townRef.current;
+      if (!t || !t.running || t.sleeping) return;
+      const liveLeaders = (t.areas || []).map(ar => {
+        const members = (ar.memberIds || []).map(x => t.agents.find(a => a.id === x)).filter(Boolean);
+        const leader = members.find(m => m.id === ar.leaderId) || members[0];
+        return brainReady(leader) ? { ar, members, leader } : null;
+      }).filter(Boolean).filter(({ ar }) => !liveBusy.current.has(`report:${ar.id}`));
+      if (!liveLeaders.length || Math.random() > 0.32) return;
+      const { ar, members, leader } = pick(liveLeaders);
+      liveBusy.current.add(`report:${ar.id}`);
+      try {
+        const note = await writeLiveReport(ar, members, leader);
+        fileReport(ar.id, leader, note, true);
+      } catch (e) {
+        // quiet fallback: simulated report so the Hall inbox never stalls
+        fileReport(ar.id, leader, simulatedReport(ar, members), false);
+      } finally {
+        liveBusy.current.delete(`report:${ar.id}`);
+      }
+    }, 6000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // clock: one tick straight away, then every 2.2s.
+  // A thrown error inside the state updater would run during render and blank
+  // the whole app — so guard it: a bad tick is logged and skipped instead.
+  React.useEffect(() => {
+    const safeTick = (prev) => {
+      try { return tick(prev); }
+      catch (e) { console.error('Village tick failed (skipped):', e); return prev; }
+    };
+    setTown(safeTick);
+    const id = setInterval(() => setTown(safeTick), 2200);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── user actions ──────────────────────────────────────────────────────────
+  function say(txt) { setToast(txt); setTimeout(() => setToast(''), 3200); }
+
+  function giveDirective() {
+    const text = directive.trim();
+    if (!text) return;
+    setTown(prev => {
+      const s = { ...prev, agents: prev.agents.map(a => ({ ...a })), feed: [...prev.feed] };
+      const target = pick(s.agents.filter(a => a.roleId === 'manager')) || pick(s.agents);
+      const worker = pick(s.agents);
+      if (target) { target.status = 'working'; target.currentTask = `Got your order: “${text}”`; }
+      if (worker) { worker.status = 'working'; worker.currentTask = text; }
+      s.feed.unshift(pushFeed(`Day ${s.day} · ${s.hour}:00`, `📢 You told the town: “${text}” — <b>${target?.name}</b> is organising it.`, 'you'));
+      return s;
+    });
+    setDirective('');
+    say('Order sent to the Manager — watch the feed.');
+  }
+
+  function wakeNow() {
+    setTown(prev => ({ ...prev, sleeping: false, sleepLeft: 0, hour: 9, day: prev.day + (prev.hour >= 18 ? 1 : 0), tokensLeft: prev.tokenBudget, agents: prev.agents.map(a => ({ ...a, status: 'idle', currentTask: null })) }));
+    say('Town woken — tokens refilled.');
+  }
+
+  function resetTown() {
+    if (!window.confirm('Reset the town? This clears your saved village.')) return;
+    localStorage.removeItem(LS_KEY);
+    const s = freshState(); s.agents = layout(s.agents, s.areas);
+    setTown(s); setSelectedId(null); setSelectedAreaId(null);
+    say('New town founded.');
+  }
+
+  // ── area actions ──────────────────────────────────────────────────────────
+  function setAreaName(areaId, name) {
+    const clean = (name || '').trim().slice(0, 32);
+    if (!clean) return;
+    setTown(prev => ({
+      ...prev,
+      areas: prev.areas.map(ar => ar.id === areaId ? { ...ar, name: clean } : ar),
+      agents: prev.agents.map(a => a.areaId === areaId && a.currentTask && a.currentTask.includes(':') ? { ...a, currentTask: a.currentTask.replace(/^[^:]+:/, `${clean}:`) } : a),
+    }));
+    say(`Area renamed to “${clean}”.`);
+  }
+  function setAreaTask(areaId, task) {
+    setTown(prev => ({
+      ...prev,
+      areas: prev.areas.map(ar => ar.id === areaId ? { ...ar, task: task.trim() } : ar),
+      agents: prev.agents.map(a => a.areaId === areaId ? { ...a, currentTask: task.trim() ? `${prev.areas.find(x => x.id === areaId)?.name || 'Area'}: ${task.trim()}` : a.currentTask } : a),
+    }));
+  }
+  function setAreaLeader(areaId, agentId) {
+    setTown(prev => ({ ...prev, areas: prev.areas.map(ar => ar.id === areaId ? { ...ar, leaderId: agentId } : ar) }));
+  }
+  function simulatedReport(ar, members) {
+    const views = members.reduce((n, m) => n + (m.views || 0), 0);
+    const posts = members.reduce((n, m) => n + (m.posts || 0), 0);
+    const earned = members.reduce((n, m) => n + (m.earned || 0), 0);
+    return `${ar.name} update: ${posts} posts and ${fmt(views)} views so far${ar.task ? ` on “${ar.task}”` : ''}. ${pick(['On track.', 'Morale high.', 'Budget healthy.', 'One post taking off.', 'Needs a nudge from the Hall.'])}${earned ? ` Banked ${money(earned)} so far.` : ''}`;
+  }
+  function fileReport(areaId, leader, note, liveReport) {
+    const t = townRef.current;
+    const stamp = `Day ${t.day} · ${t.hour}:00`;
+    setTown(prev => {
+      const areas = prev.areas.map(x => x.id === areaId
+        ? { ...x, note, lastReportAt: stamp, reports: [{ id: Date.now() + Math.random(), from: leader.id, fromName: leader.name, text: note, stamp, live: !!liveReport, demo: !!liveReport && isDemo(leader) }, ...(x.reports || [])].slice(0, 20) }
+        : x);
+      const arName = prev.areas.find(x => x.id === areaId)?.name || 'Area';
+      const agents = prev.agents.map(a => a.id === leader.id ? { ...a, status: 'messaging', currentTask: `Reported to Town Hall (${arName})`, lastOutput: note } : a);
+      const feed = [...prev.feed];
+      feed.unshift(pushFeed(stamp, `🏛️ <b>${escapeHtml(leader.name)}</b> (${escapeHtml(arName)})${liveReport ? (isDemo(leader) ? ' · 🎭 demo-brain report' : ' · 🤖 live-AI report') : ''} reported to the Town Hall: “${escapeHtml(note)}”`, 'report'));
+      const xfers = [{ id: Date.now() + Math.random(), from: leader.id, to: '__hall__', at: Date.now() }, ...prev.xfers].slice(0, 40);
+      return { ...prev, areas, agents, feed: feed.slice(0, 60), xfers };
+    });
+  }
+  async function writeLiveReport(ar, members, leader) {
+    const statsLine = members.map(m => `${m.name} (${roleOf(m.roleId).name}: ${m.posts} posts, ${fmt(m.views)} views, ${m.status}${m.currentTask ? `, currently ${m.currentTask}` : ''})`).join('; ');
+    const prompt = `You are ${leader.name}, leader of the "${ar.name}" area in a tiny AI village (2-3 neighbouring houses working together). Write ONE short report (max 55 words, 1-2 sentences) to the Town Hall. Area task: "${ar.task || 'no task set yet'}". Town goal: $${fmt(townRef.current.goal || 1000)}. Area members and their progress so far: ${statsLine}. Sound like a real team leader: mention progress honestly, one next step, and anything you need. Reply with just the report, no quotes, no preamble.`;
+    const { text, tokens } = await askAgent({ ...leader.cfg, roleId: leader.roleId, name: leader.name }, prompt);
+    const clean = (text || '').replace(/\s+/g, ' ').trim().slice(0, 420);
+    if (!clean) throw new Error('Model returned an empty report.');
+    const used = tokens > 0 ? tokens : Math.round(clean.length * 1.3);
+    setTown(prev => ({ ...prev, tokensLeft: Math.max(0, prev.tokensLeft - used), tokensUsed: prev.tokensUsed + used, agents: prev.agents.map(a => a.id === leader.id ? { ...a, tokens: (a.tokens || 0) + used, lastOutput: clean } : a) }));
+    return clean;
+  }
+  async function reportArea(areaId) {
+    const t = townRef.current;
+    const ar = (t.areas || []).find(x => x.id === areaId);
+    if (!ar) return;
+    const members = (ar.memberIds || []).map(id => t.agents.find(a => a.id === id)).filter(Boolean);
+    const leader = members.find(m => m.id === ar.leaderId) || members[0];
+    if (!leader) { say('That area has no leader yet.'); return; }
+    if (brainReady(leader) && !reporting.has(areaId)) {
+      setReporting(prev => new Set(prev).add(areaId));
+      setTown(prev => ({ ...prev, agents: prev.agents.map(a => a.id === leader.id ? { ...a, status: 'working', currentTask: `Writing live-AI report for ${ar.name}…` } : a) }));
+      try {
+        const note = await writeLiveReport(ar, members, leader);
+        fileReport(areaId, leader, note, true);
+        say(`${isDemo(leader) ? '🎭' : '🤖'} ${leader.name} filed a ${isDemo(leader) ? 'demo-brain' : 'live-AI'} report — click the Hall 🏛️ to read it.`);
+        return;
+      } catch (e) {
+        const note = simulatedReport(ar, members);
+        fileReport(areaId, leader, note, false);
+        say(`⚠️ ${leader.name}'s live report failed (${e.message}) — filed a simulated one instead.`);
+        return;
+      } finally {
+        setReporting(prev => { const n = new Set(prev); n.delete(areaId); return n; });
+      }
+    }
+    fileReport(areaId, leader, simulatedReport(ar, members), false);
+    say(`${leader.name} reported to the Town Hall — click the Hall 🏛️ to read it.`);
+  }
+  function shuffleAreas() {
+    setTown(prev => {
+      const { areas, agentArea } = buildAreas(prev.agents, null);
+      const agents = prev.agents.map(a => ({ ...a, areaId: agentArea[a.id] || null }));
+      const laid = layout(agents.map(a => ({ ...a })), areas);
+      const byId = new Map(laid.map(a => [a.id, a]));
+      return { ...prev, areas, agents: prev.agents.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y, areaId: p.areaId } : a; }) };
+    });
+    say('Areas reshuffled — new neighbours, new tasks.');
+  }
+
+  const tokenPct = Math.max(0, Math.min(100, (town.tokensLeft / town.tokenBudget) * 100));
+  const goalPct = Math.min(100, (town.revenue / Math.max(town.goal, 1)) * 100);
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-badge">🏡</span>
+          <div>
+            <h1>{town.townName} <span className="dim">· AI Village</span></h1>
+            <p>Day {town.day} · {String(town.hour).padStart(2, '0')}:00 {town.sleeping ? '· 💤 sleeping' : '· ☀️ awake'}
+              {' · '}{stats.agents} agents ({stats.live} live AI) · {stats.working} working now · {stats.areas} areas · {stats.reports} reports to the Hall</p>
+          </div>
+        </div>
+        <div className="top-actions">
+          <button className="btn" onClick={() => setShowAdd(true)}>＋ Add your own AI agent</button>
+          <button className="btn gold" data-open-hall onClick={() => setShowHall(true)}>🏛️ Town Hall {stats.reports ? `(${stats.reports})` : ''}</button>
+          <button className="btn ghost" onClick={() => setTown(t => ({ ...t, running: !t.running }))}>{town.running ? '⏸ Pause' : '▶ Run'}</button>
+          {town.sleeping && <button className="btn" onClick={wakeNow}>☀️ Wake town</button>}
+          <button className="btn ghost" onClick={resetTown}>↺ New town</button>
+        </div>
+      </header>
+
+      <section className="statbar">
+        <Stat label="Revenue" value={money(town.revenue)} sub={`goal ${money(town.goal)}`} pulse={town.revenue > 0} />
+        <div className="stat wide">
+          <span className="stat-label">Progress to goal</span>
+          <div className="bar"><div className="bar-fill gold" style={{ width: goalPct + '%' }} /></div>
+          <span className="stat-sub">{goalPct.toFixed(0)}% of {money(town.goal)} — balance {money(town.balance)}</span>
+        </div>
+        <Stat label="Views" value={fmt(town.views)} sub={`${town.posts} posts`} />
+        <Stat label="Shirts sold" value={String(town.shirtSales)} sub={`${town.shirtsList.length} designs live`} />
+        <div className="stat wide">
+          <span className="stat-label">⚡ Token energy {town.sleeping ? '(empty — sleeping)' : ''}</span>
+          <div className="bar"><div className={`bar-fill ${tokenPct < 25 ? 'red' : 'green'}`} style={{ width: tokenPct + '%' }} /></div>
+          <span className="stat-sub">{fmt(town.tokensUsed)} used · {fmt(town.tokensLeft)} left this cycle</span>
+        </div>
+        <Stat label="Ad spend" value={`$${town.adSpent}`} sub={`of $${town.adBudget} cap · card $${town.cardLimit}`} />
+      </section>
+
+      <main className="layout">
+        <section className="map-panel panel">
+          <div className="panel-head">
+            <h2>The village · grouped into areas</h2>
+            <span className="hint">Click a house to meet its agent · click the Town Hall 🏛️ for reports · lines = agents messaging</span>
+          </div>
+          <TownMap town={town} selectedId={selectedId} selectedAreaId={selectedAreaId} onSelect={(id) => { setSelectedId(id); }} onSelectArea={setSelectedAreaId} onOpenHall={() => setShowHall(true)} />
+          <div className="legend">
+            {ROLES.map(r => <span key={r.id}><i style={{ background: r.roof }} />{r.name}</span>)}
+          </div>
+          <AreasPanel town={town} selectedAreaId={selectedAreaId} onSelectArea={setSelectedAreaId} onSelectAgent={setSelectedId} onSetTask={setAreaTask} onSetLeader={setAreaLeader} onSetName={setAreaName} onReport={reportArea} reporting={reporting} onShuffle={shuffleAreas} />
+        </section>
+
+        <aside className="side">
+          <section className="panel">
+            <div className="panel-head"><h2>🎛️ How much do you run this town?</h2></div>
+            <p className="muted">Left = you assign every job. Right = agents decide themselves (like in the video, they invented the Merch Studio on their own). Higher autonomy = a little more reach, a little more chaos.</p>
+            <label className="slider-row">
+              <span>You assign</span>
+              <input type="range" min="0" max="100" value={town.autonomy}
+                onChange={e => setTown(t => ({ ...t, autonomy: Number(e.target.value) }))} />
+              <span>They decide</span>
+            </label>
+            <p className="center-note"><b>{town.autonomy}% autonomous</b> — {town.autonomy > 70 ? 'the agents are basically running the show.' : town.autonomy > 35 ? 'a shared company: you steer, they choose the details.' : 'you are a hands-on mayor.'}</p>
+
+            <form className="directive" onSubmit={e => { e.preventDefault(); giveDirective(); }}>
+              <input value={directive} onChange={e => setDirective(e.target.value)} placeholder='Give an order, e.g. “Make 3 posts about rainy-day food”' />
+              <button className="btn" type="submit">Send order</button>
+            </form>
+            <div className="chips">
+              {['Post about cats today', 'Design a shirt from the best post', 'Boost the top post with ads', 'Everyone focus on money this week'].map(c => (
+                <button key={c} type="button" onClick={() => setDirective(c)}>{c}</button>
+              ))}
+            </div>
+          </section>
+
+          <section className="panel grow">
+            <div className="panel-head"><h2>📜 Town feed</h2><span className="hint">newest first</span></div>
+            <ul className="feed">
+              {town.feed.length === 0 && <li className="muted">The town is quiet… give it a moment at full speed.</li>}
+              {town.feed.slice(0, 22).map(f => (
+                <li key={f.id} className={`feed-${f.kind}`}>
+                  <span className="feed-time">{f.t}</span>
+                  <span dangerouslySetInnerHTML={{ __html: f.text }} />
+                </li>
+              ))}
+            </ul>
+          </section>
+        </aside>
+      </main>
+
+      <section className="bottom-grid">
+        <div className="panel">
+          <div className="panel-head"><h2>🧑‍🤝‍🧑 Villagers ({town.agents.length})</h2></div>
+          <div className="agent-list">
+            {town.agents.map(a => (
+              <button key={a.id} className={`agent-chip ${selectedId === a.id ? 'on' : ''}`} onClick={() => setSelectedId(a.id)}>
+                <span className={`dot dot-${a.status}`} />
+                <span className="chip-name">{a.name}{a.live ? ' 🤖' : ''}</span>
+                <span className="chip-role" style={{ color: roleOf(a.roleId).roof }}>{roleOf(a.roleId).name}</span>
+                <span className="chip-task">{a.currentTask || '—'}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="panel">
+          <div className="panel-head"><h2>🏦 Bank ledger</h2><span className="hint">Penny keeps accounts · card limit ${town.cardLimit}</span></div>
+          {town.ledger.length === 0
+            ? <p className="muted">No money has moved yet. Revenue appears here when a shirt sells; ad spend appears when Ads runs a campaign.</p>
+            : <ul className="ledger">{town.ledger.slice(0, 10).map(l => (
+                <li key={l.id}><span>{l.text}<small> {l.stamp}</small></span><b className={l.amt >= 0 ? 'pos' : 'neg'}>{l.amt >= 0 ? '+' : '−'}${Math.abs(l.amt)}</b></li>
+              ))}</ul>}
+          <div className="shop">
+            <h3>👕 Merch Studio — live designs ({town.shirtsList.length})</h3>
+            {town.shirtsList.length === 0
+              ? <p className="muted">No shirts yet. When a post pops off, the Merch Studio tends to invent one on its own.</p>
+              : <div className="shirt-row">{town.shirtsList.slice(0, 6).map(sh => (
+                  <div key={sh.id} className="shirt">
+                    <div className="shirt-body">“{sh.quote}”</div>
+                    <small>${sh.price} · sold {sh.sold} · from “{sh.topic}”</small>
+                  </div>
+                ))}</div>}
+          </div>
+        </div>
+      </section>
+
+      <p className="sim-note">Simulated villagers run free in your browser. Houses with 🤖 + a cyan dot are powered by a real model you connected — their own words appear in the feed, and any failed call falls back to the simulated villager. Keys go straight from your browser to the provider you chose (this tab only, unless you tick “Remember”). Your town saves automatically on this device.</p>
+
+      {selectedArea && (
+        <AreaDrawer area={selectedArea} town={town} onClose={() => setSelectedAreaId(null)}
+          onSelectAgent={(id) => { setSelectedAreaId(null); setSelectedId(id); }}
+          onSetTask={setAreaTask} onSetLeader={setAreaLeader} onSetName={setAreaName} onReport={reportArea} reporting={reporting} />
+      )}
+
+      {showHall && (
+        <HallModal town={town} onClose={() => setShowHall(false)}
+          onSelectArea={(id) => { setShowHall(false); setSelectedAreaId(id); }}
+          onSelectAgent={(id) => { setShowHall(false); setSelectedId(id); }}
+          onReport={reportArea} reporting={reporting} />
+      )}
+
+      {selected && (
+        <AgentDrawer agent={selected} town={town} onClose={() => setSelectedId(null)}
+          onRename={(name) => setTown(t => ({ ...t, agents: t.agents.map(a => a.id === selected.id ? { ...a, name } : a) }))}
+          onSaveCfg={(cfg, live) => setTown(t => ({ ...t, agents: t.agents.map(a => a.id === selected.id ? { ...a, cfg, live, lastOutput: live ? 'Connected — asking the model…' : a.lastOutput } : a) }))}
+          onMoveArea={(areaId) => setTown(t => {
+            const current = (t.areas || []).find(ar => (ar.memberIds || []).includes(selected.id));
+            if (current && current.id === areaId) return t;
+            const target = (t.areas || []).find(ar => ar.id === areaId);
+            // keep every area at 2–3 houses: never let a move push an area past 3
+            if (!target || (target.memberIds || []).length >= 3) {
+              setTimeout(() => say('That area already has 3 houses — the limit is 2–3 per area.'), 0);
+              return t;
+            }
+            const areas = (t.areas || []).map(ar => {
+              let memberIds = (ar.memberIds || []).filter(id => id !== selected.id);
+              if (ar.id === areaId) memberIds = [...memberIds, selected.id];
+              const leaderId = memberIds.includes(ar.leaderId) ? ar.leaderId : (memberIds[0] || null);
+              return { ...ar, memberIds, leaderId };
+            }).filter(ar => ar.memberIds.length);
+            const agents = t.agents.map(a => a.id === selected.id ? { ...a, areaId } : a);
+            const laid = layout(agents.map(a => ({ ...a })), areas);
+            const byId = new Map(laid.map(a => [a.id, a]));
+            return { ...t, areas, agents: agents.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y } : a; }) };
+          })}
+          onRemove={() => { setTown(t => {
+            const agentsRaw = t.agents.filter(a => a.id !== selected.id);
+            const areas = (t.areas || []).map(ar => {
+              const memberIds = (ar.memberIds || []).filter(id => id !== selected.id);
+              return { ...ar, memberIds, leaderId: memberIds.includes(ar.leaderId) ? ar.leaderId : (memberIds[0] || null) };
+            }).filter(ar => ar.memberIds.length);
+            agentsRaw.forEach(a => { if (!areas.some(ar => ar.memberIds.includes(a.id)) && areas.length) areas[areas.length - 1].memberIds.push(a.id); });
+            const agents = layout(agentsRaw.map(a => ({ ...a, areaId: (areas.find(ar => ar.memberIds.includes(a.id)) || {}).id })), areas);
+            return { ...t, agents, areas: areas.map(ar => ({ ...ar, cx: agents.find(a => a.id === ar.memberIds[0])?.x, cy: agents.find(a => a.id === ar.memberIds[0])?.y })) };
+          }); setSelectedId(null); say(`${selected.name} moved out of the village.`); }}
+        />
+      )}
+      {showAdd && (
+        <AddAgentModal
+          onClose={() => setShowAdd(false)}
+          onAdd={(agent) => {
+            setTown(t => {
+              // join the smallest area (2–3 houses), or start a new tiny area if all are full
+              let areas = (t.areas || []).map(ar => ({ ...ar, memberIds: [...(ar.memberIds || [])] }));
+              let target = areas.filter(ar => ar.memberIds.length < 3).sort((x, y) => x.memberIds.length - y.memberIds.length)[0];
+              if (!target) {
+                target = { id: `area-${Date.now()}`, name: 'New Lane', task: `${roleOf(agent.roleId).name} work`, memberIds: [], leaderId: agent.id, note: '', reports: [], lastReportAt: null };
+                areas = [...areas, target];
+              }
+              target.memberIds.push(agent.id);
+              if (!target.leaderId || !target.memberIds.includes(target.leaderId)) target.leaderId = target.memberIds[0];
+              const withAgent = [...t.agents, { ...agent, areaId: target.id }];
+              const laid = layout(withAgent.map(a => ({ ...a })), areas);
+              const byId = new Map(laid.map(a => [a.id, a]));
+              const agents = withAgent.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y } : a; });
+              const feed = [...t.feed];
+              feed.unshift(pushFeed(`Day ${t.day} · ${t.hour}:00`, `🏡 <b>${escapeHtml(agent.name)}</b> moved into ${roleOf(agent.roleId).name} · ${escapeHtml(target.name)}${agent.live ? ' — powered by a live AI model 🤖' : ' (simulated villager — connect a model anytime from their house)'}.`, 'live'));
+              return { ...t, agents, areas, feed: feed.slice(0, 60) };
+            });
+            setShowAdd(false);
+            setSelectedId(agent.id);
+            say(`${agent.name} moved into the village!`);
+          }}
+        />
+      )}
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}
