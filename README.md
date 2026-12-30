@@ -4,6 +4,16 @@ A playable, **simulated** AI village that runs entirely in the browser: 32 villa
 
 `dashboard/` is the separate, untouched AI Agent Dashboard.
 
+## Play online (GitHub Pages)
+
+**https://no-name-required.github.io/Ai-Town/**
+
+The site is served straight from this repo's `docs/` folder on the `master` branch (Settings → Pages → Deploy from a branch → `master` / `/docs`).
+
+- `docs/index.html` loads `docs/loader.js`, which fetches the six compressed chunks `docs/bundle-00.b64` … `docs/bundle-05.b64`, decompresses them in the browser and starts the app (≈90 KB of JavaScript, no build step needed to publish).
+- `docs/` is generated from `src/` with `npm run build` (Vite + Preact compat). If you rebuild, copy `dist/assets/*` over `docs/assets/`, point `docs/index.html` at the new CSS file, and re-split the JS bundle into the six `bundle-*.b64` chunks — don't overwrite `docs/` wholesale, or the custom `index.html`, `loader.js` and `.nojekyll` are lost.
+- The 🎭 demo brain works on the published site with no API key. Real AI keys are pasted only inside the app.
+
 ## Run locally
 
 Needs Node.js 18+.
