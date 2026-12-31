@@ -359,9 +359,12 @@ function BrainPanel({ agent, onSaveCfg }) {
 }
 
 // ── Add your own agent ──────────────────────────────────────────────────────
-function AddAgentModal({ onClose, onAdd }) {
+function AddAgentModal({ areas, onClose, onAdd }) {
   const [name, setName] = useState('');
   const [roleId, setRoleId] = useState('creator');
+  // Where the new villager lives: 'auto' (smallest area, or a new lane when
+  // every area has 3+ houses), any existing area id, or 'new' for a new lane.
+  const [areaChoice, setAreaChoice] = useState('auto');
   const [live, setLive] = useState(false);
   const [provider, setProvider] = useState('demo');
   const [model, setModel] = useState(PROVIDERS.demo.models[0]);
@@ -379,6 +382,7 @@ function AddAgentModal({ onClose, onAdd }) {
       id: `mine-${Date.now()}`,
       name: name.trim() || `New ${role.name}`,
       roleId, emoji: role.emoji,
+      areaId: areaChoice === 'auto' ? null : areaChoice,
       status: 'idle', currentTask: null,
       posts: 0, views: 0, tokens: 0, earned: 0, mood: 75,
       live, cfg, lastOutput: null, x: 0, y: 0,
@@ -395,6 +399,16 @@ function AddAgentModal({ onClose, onAdd }) {
         <label>Job house
           <select value={roleId} onChange={e => { setRoleId(e.target.value); setPersona(ROLE_PERSONAS[e.target.value] || ''); }}>
             {ROLES.map(r => <option key={r.id} value={r.id}>{r.emoji} {r.name}</option>)}
+          </select>
+        </label>
+        <label>Home area — where their house goes
+          <select data-add-area value={areaChoice} onChange={e => setAreaChoice(e.target.value)}>
+            <option value="auto">Auto — join the smallest area (new lane if all are full)</option>
+            {(areas || []).map(ar => {
+              const n = (ar.memberIds || []).length;
+              return <option key={ar.id} value={ar.id}>{ar.name} ({n} house{n === 1 ? '' : 's'})</option>;
+            })}
+            <option value="new">➕ New area — start a brand-new lane</option>
           </select>
         </label>
         <label>Brain
@@ -429,7 +443,7 @@ function AddAgentModal({ onClose, onAdd }) {
           {provider !== 'ollama' && provider !== 'demo' && (
             <label className="check"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} /> Remember key on this device (otherwise this tab only)</label>
           )}
-        </>)}
+        </>)} 
         <button className="btn" type="submit">Move them into the village 🏡</button>
       </form>
     </div>
