@@ -11,7 +11,7 @@ import { runAgentTask, applyRuntimeChanges, makeMockAgentCallChat, resetBudgets 
 import { gatewayChat } from './gateway.js';
 import {
   checkToolCall, executeToolCall, makeLogEntry, previewResult, appendToolLog, addPendingCall, removePendingCall,
-  setToolOverride, upsertCustomTool, removeCustomTool, setAgentGrant, appendDraft, importToolPack,
+  setToolOverride, upsertCustomTool, removeCustomTool, setAgentGrant, appendDraft, importToolPack, setRunnerTools,
 } from './tools.js';
 
 // Top-level guard: if anything in the village throws while rendering, show a
@@ -101,6 +101,24 @@ function Village() {
     areas: (town.areas || []).length,
     reports: (town.areas || []).reduce((n, a) => n + (a.reports?.length || 0), 0),
   }), [town]);
+
+  // Phase 3A: ask the Worker's tool runner for its catalog (HTTP / MCP tools it
+  // can run right now). Kept in memory only — every page load asks again.
+  React.useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const res = await fetch('api/tools', { headers: { Accept: 'application/json' } });
+        const data = res.ok ? await res.json() : null;
+        if (!alive) return;
+        if (data && data.ok === true && Array.isArray(data.tools)) setTown(t => setRunnerTools(t, data.tools, data.info || {}));
+        else setTown(t => setRunnerTools(t, [], null));
+      } catch {
+        if (alive) setTown(t => setRunnerTools(t, [], null));
+      }
+    })();
+    return () => { alive = false; };
+  }, []);
 
   const selected = town.agents.find(a => a.id === selectedId) || null;
   const selectedArea = (town.areas || []).find(a => a.id === selectedAreaId) || null;
