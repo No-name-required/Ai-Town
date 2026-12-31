@@ -18,8 +18,14 @@
 //                never be borrowed). Tools are discovered with tools/list and
 //                called with tools/call; nothing is cached on the client.
 //
-// Python / FFmpeg tools are NOT handled here — they need the separate runner
-// host planned as step 2; this module reports nothing for those runtimes.
+//   runner-python / runner-ffmpeg (Phase 3B, M3)
+//                Python script and FFmpeg jobs run on the separate runner host
+//                (runner/), which the Worker reaches through runner-host.js with
+//                signed requests. RUNNER_HOST_URL + RUNNER_HOST_SECRET configure
+//                it; the host's /v1/manifest supplies the py.* / ffmpeg.* tools.
+//                No host configured = those ids answer 503 runner_host_not_configured.
+
+import { listHostTools, getHostToolState, callHostTool, RunnerHostError, HOST_MANIFEST_TIMEOUT_MS } from './runner-host.js';
 
 export const HTTP_FETCH_ID = 'http.fetch';
 export const MCP_PROTOCOL = '2025-03-26';
@@ -401,7 +407,19 @@ export async function listRunnerTools(env, fetchImpl = fetch, opts = {}) {
     }
     for (const t of list) if (tools.length < MAX_TOOLS && !tools.some((x) => x.id === t.id)) tools.push(t.manifest);
   }
-  return { tools, info: { httpAllowConfigured: allow.length > 0, httpHosts: allow.length, mcpServers: servers.length } };
+  // Python / FFmpeg tools come from the runner host manifest (cached 5 min; never throws).
+  let hostInfo = { configured: false, online: false, tools: [] };
+  try { hostInfo = await listHostTools(env, fetchImpl, { timeoutMs: clampMs(opts.hostManifestTimeoutMs, HOST_MANIFEST_TIMEOUT_MS), fresh: opts.fresh === true }); }
+  catch { hostInfo = { configured: readRunnerHostConfig(env).configured, online: false, tools: [] }; }
+  const hostTools = Array.isArray(hostInfo.tools) ? hostInfo.tools : [];
+  for (const t of hostTools) if (tools.length < MAX_TOOLS && !tools.some((x) => x.id === t.id)) tools.push(t);
+  return {
+    tools,
+    info: {
+      httpAllowConfigured: allow.length > 0, httpHosts: allow.length, mcpServers: servers.length,
+      runnerHostConfigured: hostInfo.configured === true, runnerHostOnline: hostInfo.online === true, runnerHostTools: hostTools.length,
+    },
+  };
 }
 
 async function findMcpTarget(env, toolId, fetchImpl, timeoutMs) {
@@ -443,5 +461,30 @@ export async function runRunnerTool(env, toolId, args, fetchImpl = fetch, opts =
     if (summarized && summarized.isError) throw new RunnerError('tool_error', String(summarized.text || 'The MCP tool reported an error.').slice(0, 500), 502);
     return { runtime: 'mcp', result: { server: target.server.id, tool: target.entry.remote, text: summarized?.text ?? '', ms: Date.now() - started } };
   }
-  throw new RunnerError('unknown_tool', `No runner handles "${id}". Python and FFmpeg tools need the separate runner host (not connected yet).`, 404);
+  if (id.startsWith('py.') || id.startsWith('ffmpeg.')) {
+    // Python / FFmpeg: only registered jobs on the separate runner host. The
+    // Worker validates arguments against the host's own manifest schema first,
+    // then the host validates them again before running a fixed script/preset.
+    const hostOpts = { timeoutMs: clampMs(opts.hostManifestTimeoutMs, HOST_MANIFEST_TIMEOUT_MS) };
+    let state = await getHostToolState(env, id, fetchImpl, hostOpts);
+    if (!state.tool) state = await getHostToolState(env, id, fetchImpl, { ...hostOpts, fresh: true }); // pick up a newly allowlisted media id
+    if (!state.tool) {
+      if (!state.configured) throw new RunnerError('runner_host_not_configured', state.message || 'The Python/FFmpeg runner host is not connected: RUNNER_HOST_URL and RUNNER_HOST_SECRET are not set on this Worker.', 503);
+      // The host did not answer (or rejected the Worker's signature), so the tool
+      // list could not be confirmed — report that, not "unknown tool".
+      if (state.online === false) throw new RunnerError(state.error || 'runner_host_unreachable', state.message || 'Could not reach the runner host.', 502);
+      throw new RunnerError('unknown_tool', `The runner host does not offer "${id}" right now.`, 404);
+    }
+    const target = state.tool;
+    const errors = validateRunnerArgs(target.inputSchema, args ?? {});
+    if (errors.length) throw new RunnerError('invalid_args', `Invalid arguments: ${errors.join('; ')}`, 400);
+    try {
+      const out = await callHostTool(env, id, args ?? {}, fetchImpl, opts);
+      return { runtime: out.runtime, result: out.result };
+    } catch (err) {
+      if (err instanceof RunnerHostError) throw new RunnerError(err.code, err.message, err.status);
+      throw err;
+    }
+  }
+  throw new RunnerError('unknown_tool', `No runner handles "${id}".`, 404);
 }
