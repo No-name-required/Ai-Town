@@ -252,9 +252,15 @@ const mcpEnv = (servers, extra = {}) => ({ RUNNER_MCP_SERVERS: JSON.stringify(se
   // agent-supplied server addresses are impossible: tool ids only, no URL args
   r = await expectError(() => runRunnerTool(env, 'mcp.https://evil.test/x', {}, m2.f), 'unknown_tool', 404);
   check('arbitrary MCP addresses as tool ids are refused', r.ok, r.detail);
-  // legacy python/ffmpeg ids refused by the runner
-  r = await expectError(() => runRunnerTool(env, 'py.run', {}, m2.f), 'unknown_tool', 404);
-  check('python/FFmpeg ids are not handled by this runner', r.ok, r.detail);
+  // Python / FFmpeg ids belong to the separate runner host (Phase 3B). Without
+  // RUNNER_HOST_URL + RUNNER_HOST_SECRET they answer runner_host_not_configured,
+  // never unknown_tool and never by touching the network.
+  r = await expectError(() => runRunnerTool(env, 'py.run', {}, m2.f), 'runner_host_not_configured', 503);
+  check('python id without a runner host → 503 runner_host_not_configured', r.ok, r.detail);
+  r = await expectError(() => runRunnerTool(env, 'ffmpeg.probe', { media: 'clip' }, m2.f), 'runner_host_not_configured', 503);
+  check('ffmpeg id without a runner host → 503 runner_host_not_configured', r.ok, r.detail);
+  r = await expectError(() => runRunnerTool(env, 'zz.unknown', {}, m2.f), 'unknown_tool', 404);
+  check('unrelated unknown runner ids still → 404 unknown_tool', r.ok, r.detail);
 }
 
 // ── 6. Worker routes (mock fetch) ───────────────────────────────────────────
@@ -266,7 +272,7 @@ group('6. Worker /api/tools + /api/tools/run routes');
 
   let res = await call('/api/tools', {}, {});
   let data = await res.json();
-  check('GET /api/tools (unconfigured) → ok, no tools, status flags', res.status === 200 && data.ok === true && data.tools.length === 0 && data.info.httpAllowConfigured === false && data.info.httpHosts === 0 && data.info.mcpServers === 0, JSON.stringify(data.info));
+  check('GET /api/tools (unconfigured) → ok, no tools, status flags', res.status === 200 && data.ok === true && data.tools.length === 0 && data.info.httpAllowConfigured === false && data.info.httpHosts === 0 && data.info.mcpServers === 0 && data.info.runnerHostConfigured === false && data.info.runnerHostOnline === false && data.info.runnerHostTools === 0, JSON.stringify(data.info));
 
   res = await call('/api/tools', {}, ENV_HTTP);
   data = await res.json();
@@ -291,7 +297,8 @@ group('6. Worker /api/tools + /api/tools/run routes');
   data = await res.json();
   check('unknown/unapproved tool → 404 unknown_tool (structured)', res.status === 404 && data.ok === false && data.error === 'unknown_tool' && typeof data.message === 'string', JSON.stringify(data).slice(0, 120));
   res = await post({ toolId: 'py.analyze', args: {} }, {}, ENV_HTTP);
-  check('python tool id → 404 unknown_tool', res.status === 404 && (await res.json()).error === 'unknown_tool', `${res.status}`);
+  data = await res.json();
+  check('python tool id without a runner host → 503 runner_host_not_configured', res.status === 503 && data.error === 'runner_host_not_configured' && /RUNNER_HOST_URL/.test(data.message), `${res.status} ${data.error}`);
   res = await post({ toolId: HTTP_FETCH_ID, args: { url: 'https://api.example.com/x' } }, {}, {});
   data = await res.json();
   check('http.fetch without allowlist config → 503 runner_not_configured', res.status === 503 && data.error === 'runner_not_configured', JSON.stringify(data).slice(0, 120));
@@ -373,11 +380,12 @@ let baseTown = null; let runnerAgentId = '';
   baseTown = store.freshState();
   check('starter village is intact: 9 agents in 3 areas of 3', baseTown.agents.length === 9 && baseTown.areas.length === 3 && baseTown.areas.every((a) => a.memberIds.length === 3), `${baseTown.agents.length} agents · ${baseTown.areas.map((a) => a.memberIds.length).join('/')}`);
   runnerAgentId = baseTown.agents[0].id;
-  const withRunner = tools.setRunnerTools(baseTown, [HTTP_MANIFEST, { ...HTTP_MANIFEST, id: 'py.tool', runtime: 'runner-python' }, { ...HTTP_MANIFEST, id: 'Bad Id' }], RUNNER_INFO);
+  const withRunner = tools.setRunnerTools(baseTown, [HTTP_MANIFEST, { ...HTTP_MANIFEST, id: 'py.tool', runtime: 'runner-python' }, { ...HTTP_MANIFEST, id: 'ffmpeg.tool', runtime: 'runner-ffmpeg' }, { ...HTTP_MANIFEST, id: 'zz.tool', runtime: 'shell' }, { ...HTTP_MANIFEST, id: 'Bad Id' }], RUNNER_INFO);
   const list = tools.listTools(withRunner);
   const ht = list.find((t) => t.id === HTTP_FETCH_ID);
   check('runner catalog merged into listTools with a callable handler', !!ht && ht.runner === true && typeof ht.run === 'function' && ht.approval === 'ask', `runtime=${ht?.runtime} approval=${ht?.approval}`);
-  check('server manifests for python/unknown runtimes are rejected', !list.some((t) => t.id === 'py.tool' || t.id === 'Bad Id'), `tools=${list.length}`);
+  check('server manifests for runner-python / runner-ffmpeg are accepted with a handler', ['py.tool', 'ffmpeg.tool'].every((id) => { const t = list.find((x) => x.id === id); return !!t && typeof t.run === 'function' && (t.runtime === 'runner-python' || t.runtime === 'runner-ffmpeg'); }), `tools=${list.length}`);
+  check('server manifests for unknown runtimes / bad ids are rejected', !list.some((t) => t.id === 'zz.tool' || t.id === 'Bad Id'), `tools=${list.length}`);
   check('runner status stored (connected, hosts, servers)', withRunner.toolRegistry.runnerInfo.connected === true && withRunner.toolRegistry.runnerInfo.httpHosts === 1, JSON.stringify(withRunner.toolRegistry.runnerInfo));
   check('offline catalog keeps browser-JS tools and shows offline status', tools.listTools(tools.setRunnerTools(baseTown, [], null)).length === 6 && tools.setRunnerTools(baseTown, [], null).toolRegistry.runnerInfo.connected === false, 'connected=false');
 
