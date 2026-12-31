@@ -1,8 +1,8 @@
 # Phase 3B — Separate authenticated runner host (Python + FFmpeg)
 
-Status: **M0 + M1 implemented** in [`runner/`](runner/README.md) (see §13) · decisions in §10 answered ·
-M2 (FFmpeg) and M3/M4 (Worker client, deploy, live verification) pending · nothing in `src/` or
-`docs/` has changed for Phase 3B yet.
+Status: **M0 + M1 + M2 implemented** in [`runner/`](runner/README.md) (see §13) · decisions in §10
+answered · M3/M4 (Worker client, deploy, live verification) pending · nothing in `src/` or `docs/`
+has changed for Phase 3B yet.
 
 ## 1. Goal
 
@@ -215,13 +215,42 @@ a generic message), `runner_timeout` 504, `runner_job_error` 502, `too_large` 41
   invalid args, unknown job, size/timeout limits, bootstrap path-traversal refusal, rate limit,
   startup guards. Phase 3A suite still 114/114.
 
+### M2 — FFmpeg jobs ✅ (implemented in `runner/media.mjs` + `runner/jobs.mjs`)
+
+- `ffmpeg.probe` and `ffmpeg.transcode` (`mp4-720p`, `mp3-128k`, `gif-480`), runtime
+  `runner-ffmpeg` (a refinement of the earlier "everything is `runner-python`" note: M3 adds both
+  `runner-python` and `runner-ffmpeg` to `RUNNER_RUNTIMES`).
+- Inputs come only from the host's `RUNNER_MEDIA_ALLOW="id=https://…,id2=https://…"` allowlist
+  (https only; plain http only for loopback tests; ids are opaque labels). Agents send a media id,
+  never a URL, path, filter or codec. Invalid entries are skipped and logged as a count only.
+- The FFmpeg tools appear in `/v1/manifest` only when at least one media source is allowlisted;
+  with none, calling them returns `400 invalid_args` ("no media sources are configured").
+- `ffprobe` runs with `-protocol_whitelist http,https,tcp,tls` and `-max_redirects 0` (local files
+  and redirects are refused); the result is rebuilt field by field (no `filename`, no tags), max 20
+  streams.
+- `ffmpeg.transcode` runs fixed argv presets in a fresh scratch directory (no shell, 20 s wall
+  clock): `mp4-720p` H.264/AAC scaled to fit 1280×720, first 15 s; `mp3-128k` first 15 s;
+  `gif-480` 8 fps, 480 px wide, 64 colours, first 6 s. Output is returned as base64; binary cap
+  **160 KB** (≈213 KB base64, keeping the JSON response under 256 KB) → `413 too_large` beyond it.
+- Dockerfile now installs `ffmpeg` (ffmpeg + ffprobe) and copies `media.mjs`; package version 0.3.0.
+- Tests: `node scripts/phase3b-runner-host-tests.mjs` → **170/170 passed (95 real-local, 75 unit)**.
+  The M2 part generates a real 2 s MP4 and 3 s MP3 with `lavfi` in a temp dir, serves them from a
+  throwaway local HTTP server, and checks: manifest/enum, real probe facts (h264/aac 160x120 10 fps,
+  mp3 44100 Hz), no URL/path/`filename` in results, redirect refused without a follow-up request,
+  404 source → 502, bad ids/presets/extra args/URL-as-media → 400, all three presets produce valid
+  files (re-probed: H.264 960×720 + AAC, MP3 128 kbps, GIF 480×360), base64 length == `bytes` and
+  response < 256 KB, 2 KB cap → `too_large` 413, logs carry tool ids/timings only.
+
 ### Next
 
-- **M2**: `ffmpeg.probe` + `ffmpeg.transcode` (registered presets, host-allowlisted source URLs via
-  `RUNNER_MEDIA_ALLOW`, base64 output cap), extend the 3B test suite.
-- **M3**: `src/runner-host.js` Worker client, `runner.js` dispatch, `tools.js` runtime enablement,
-  Tool Library status line.
+- **M3**: `src/runner-host.js` Worker client, `runner.js` dispatch (`py.*` / `ffmpeg.*`),
+  `tools.js` runtime enablement (`runner-python`, `runner-ffmpeg`), Tool Library status line,
+  rebuild `docs/`, local `wrangler dev` end-to-end run.
 - **M4**: deploy the image, user sets `RUNNER_HOST_URL` + `RUNNER_HOST_SECRET` in Cloudflare, live
   verification, then the real-model Town Hall run when OpenRouter allows it.
 - Docker image was not built here (no Docker daemon in this workspace); the host was run directly
-  with Node for all real-local tests.
+  with Node for all real-local tests. The Dockerfile's `ffmpeg` package comes from Debian
+  bookworm, which ships libx264 and libmp3lame like the local FFmpeg 5.1 build used in tests.
+- The Worker-side 12 KB text clip must not truncate a successful `ffmpeg.transcode` result (base64
+  is up to ~213 KB); M3 handles transcode results separately from text clipping, within the
+  256 KB host cap.
