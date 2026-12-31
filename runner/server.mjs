@@ -1,4 +1,4 @@
-// Pixelton runner host — Phase 3B (M0/M1). Zero dependencies; Node 22+.
+// Pixelton runner host — Phase 3B (M0/M1/M2). Zero dependencies; Node 22+.
 //
 //   GET  /v1/health    unauthenticated, {ok:true} only
 //   GET  /v1/manifest  signed → registered job manifests
@@ -7,12 +7,15 @@
 // Env: RUNNER_HOST_SECRET (required, ≥32 chars), RUNNER_HOST_PORT (default 8788),
 //      RUNNER_HOST_BIND (default 127.0.0.1), RUNNER_JOB_TIMEOUT_MS (default 20000),
 //      RUNNER_HOST_RATE_MAX (requests per minute, default 120), RUNNER_MAX_CONCURRENT (default 2),
-//      RUNNER_PYTHON (python binary, default python3).
+//      RUNNER_PYTHON (python binary, default python3),
+//      RUNNER_MEDIA_ALLOW (media id=url list for the FFmpeg jobs), RUNNER_FFMPEG / RUNNER_FFPROBE
+//      (binaries, default ffmpeg / ffprobe).
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { MIN_SECRET_LENGTH, verifyRequest } from './auth.mjs';
 import { RunnerHostError } from './errors.mjs';
 import { JOB_TIMEOUT_MS, SERVICE, VERSION, manifest, runJob } from './jobs.mjs';
+import { parseMediaAllow } from './media.mjs';
 
 export const MAX_BODY_BYTES = 16 * 1024;
 export const RATE_WINDOW_MS = 60 * 1000;
@@ -55,9 +58,12 @@ export function createRunnerServer({
   jobTimeoutMs = JOB_TIMEOUT_MS,
   rateMax = 120,
   maxConcurrent = 2,
+  mediaAllowText = process.env.RUNNER_MEDIA_ALLOW || '',
   log = () => {},
 } = {}) {
   const nonces = new Map();
+  const mediaAllow = parseMediaAllow(mediaAllowText);
+  if (mediaAllow.errors.length) log(`RUNNER_MEDIA_ALLOW: ignored ${mediaAllow.errors.length} invalid entr${mediaAllow.errors.length === 1 ? 'y' : 'ies'}`);
   let rate = { start: 0, count: 0 };
   let active = 0;
 
@@ -87,7 +93,7 @@ export function createRunnerServer({
 
     if (pathname === '/v1/manifest') {
       if (req.method !== 'GET') return send(res, 405, { ok: false, error: 'method_not_allowed', message: 'Use GET.' });
-      return send(res, 200, manifest());
+      return send(res, 200, manifest({ mediaAllow }));
     }
     if (pathname !== '/v1/run') return send(res, 404, { ok: false, error: 'not_found', message: 'Unknown runner route.' });
     if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'method_not_allowed', message: 'Use POST.' });
@@ -112,7 +118,7 @@ export function createRunnerServer({
     active += 1;
     const started = Date.now();
     try {
-      const out = await runJob(toolId, args, { timeoutMs: jobTimeoutMs });
+      const out = await runJob(toolId, args, { timeoutMs: jobTimeoutMs, mediaAllow });
       log(`run ok tool=${toolId} ms=${Date.now() - started}`);
       return send(res, 200, { ok: true, toolId, runtime: out.runtime, ms: Date.now() - started, result: out.result });
     } catch (err) {
@@ -152,7 +158,8 @@ if (isMain) {
   });
   server.listen(port, bind, () => {
     const addr = server.address();
-    console.log(`[runner] listening on http://${bind}:${addr.port} (${SERVICE} ${VERSION})`);
+    const allowed = parseMediaAllow(process.env.RUNNER_MEDIA_ALLOW || '').entries.size;
+    console.log(`[runner] listening on http://${bind}:${addr.port} (${SERVICE} ${VERSION}); media sources allowlisted: ${allowed}`);
   });
   const stop = () => { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 1500).unref(); };
   process.on('SIGTERM', stop);
