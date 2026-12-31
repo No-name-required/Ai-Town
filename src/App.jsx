@@ -7,6 +7,8 @@ import { Stat, TownMap, AgentDrawer, AreasPanel, AreaDrawer, HallModal, BrainPan
 import { ToolLibraryModal } from './tools-ui.jsx';
 import { ModelCentreModal } from './testing-ui.jsx';
 import { MAX_RUNS } from './bench.js';
+import { runAgentTask, applyRuntimeChanges, makeMockAgentCallChat, resetBudgets } from './agent-runtime.js';
+import { gatewayChat } from './gateway.js';
 import {
   checkToolCall, executeToolCall, makeLogEntry, previewResult, appendToolLog, addPendingCall, removePendingCall,
   setToolOverride, upsertCustomTool, removeCustomTool, setAgentGrant, appendDraft, importToolPack,
@@ -584,6 +586,33 @@ function Village() {
     return res;
   }
 
+  // ── Phase 2 agent runtime: one task as one agent ──────────────────────────
+  // Real runs go through the same-origin Model Gateway (gatewayChat); mock
+  // runs use a fake responder and are always marked simulated:true. The run
+  // only reads the approved assignment; it never auto-assigns anything. Its
+  // tool-log entries, pending calls, drafts and usage record are merged into
+  // the latest town so simulation ticks that happened meanwhile are kept.
+  async function handleRunAgentTask({ agentId, task, simulated, failPrimary, callTool }) {
+    const t = townRef.current;
+    const agent = (t.agents || []).find(a => a.id === agentId) || null;
+    const res = await runAgentTask({
+      town: t, agentId, task,
+      source: simulated ? 'mock' : 'real',
+      callChat: simulated ? makeMockAgentCallChat(agent, { callFirstTool: !!callTool, failPrimary: !!failPrimary }) : gatewayChat,
+      maxSteps: 4,
+    });
+    setTown(prev => applyRuntimeChanges(prev, res));
+    if (res.status === 'done' && res.text) say(res.simulated ? '🧪 Simulated agent run finished (mock — not a real model reply).' : `🤖 ${res.agentName} finished a real model run — see Agent runs · usage.`);
+    else if (res.status === 'rate_limited') say('⏳ Provider rate limit — nothing was retried. See Agent runs · usage.');
+    else if (res.status === 'budget_exhausted') say('💸 Usage budget reached for this agent.');
+    else if (res.status === 'not_assigned' || res.status === 'not_approved') say('✋ Approve a model assignment for this agent first (Agent assignments tab).');
+    return {
+      id: res.id, at: res.at, agentId: res.agentId, agentName: res.agentName, task: res.task, source: res.source, simulated: res.simulated,
+      status: res.status, model: res.model, attempts: res.attempts, toolCalls: res.toolCalls, errors: res.errors, steps: res.steps,
+      text: res.text, calls: res.calls, okCalls: res.okCalls, usage: res.usage, retryAfter: res.retryAfter, ms: res.ms, error: res.error,
+    };
+  }
+
   async function approvePending(p) {
     setTown(prev => removePendingCall(prev, p.id));
     const res = await runToolCall({ agentId: p.agentId, toolId: p.toolId, args: p.args, approved: true });
@@ -852,10 +881,16 @@ function Village() {
           onAddRun={(run) => setTown(t => ({ ...t, modelLab: { runs: [run, ...(t.modelLab?.runs || [])].slice(0, MAX_RUNS) } }))}
           onClearRuns={() => setTown(t => ({ ...t, modelLab: { runs: [] } }))}
           onSetAssignment={(agentId, assignment) => setTown(t => ({ ...t, agents: t.agents.map(a => a.id === agentId ? { ...a, modelAssignment: assignment } : a) }))}
+          onRunTask={handleRunAgentTask}
+          onResetBudget={(agentId) => { setTown(t => resetBudgets(t, agentId)); say(agentId ? '↺ Budget cycle reset for that agent (lifetime totals kept).' : '↺ Budget cycles reset for all agents (lifetime totals kept).'); }}
+          onApplyDrafts={(drafts) => {
+            const by = new Map((drafts || []).map(d => [d.agentId, d.assignment]));
+            setTown(t => ({ ...t, agents: t.agents.map(a => (!a.modelAssignment && by.has(a.id)) ? { ...a, modelAssignment: by.get(a.id) } : a) }));
+            say(`✨ ${drafts.length} draft assignment${drafts.length === 1 ? '' : 's'} saved — review and press Approve ✓ in Agent assignments.`);
+          }}
         />
       )}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
 }
-
