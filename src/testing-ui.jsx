@@ -443,6 +443,11 @@ export function AgentRuntimePane({ town, configured, providerLabel, onRunTask, o
 }
 
 // ── main modal ──────────────────────────────────────────────────────────────
+// The Testing Centre is free-models-only: paid models are filtered out of the
+// catalogue the moment it arrives (live list or offline snapshot), so they are
+// never listed, testable or assignable from here.
+export const freeCatalogue = (list) => (list || []).filter((m) => m && m.free === true);
+
 export function ModelCentreModal({ town, onClose, onAddRun, onClearRuns, onSetAssignment, onRunTask, onResetBudget, onApplyDrafts }) {
   const [tab, setTab] = useState('dashboard');
   const [providerId] = useState('openrouter');
@@ -466,7 +471,7 @@ export function ModelCentreModal({ town, onClose, onAddRun, onClearRuns, onSetAs
       const [p, c] = await Promise.all([fetchProviders(), fetchModels(providerId)]);
       if (dead) return;
       setProviders(p);
-      setCat({ loading: false, models: c.models || [], source: c.source, error: c.error, fetchedAt: c.fetchedAt });
+      setCat({ loading: false, models: freeCatalogue(c.models), source: c.source, error: c.error, fetchedAt: c.fetchedAt });
     })();
     return () => { dead = true; abortRef.current?.abort(); };
   }, [providerId]);
@@ -474,7 +479,7 @@ export function ModelCentreModal({ town, onClose, onAddRun, onClearRuns, onSetAs
   async function refreshCatalogue() {
     setCat((c) => ({ ...c, loading: true }));
     const c = await fetchModels(providerId, { fresh: true });
-    setCat({ loading: false, models: c.models || [], source: c.source, error: c.error, fetchedAt: c.fetchedAt });
+    setCat({ loading: false, models: freeCatalogue(c.models), source: c.source, error: c.error, fetchedAt: c.fetchedAt });
   }
 
   const openrouter = providers?.providers?.find((p) => p.id === providerId) || null;
@@ -566,8 +571,8 @@ export function ModelCentreModal({ town, onClose, onAddRun, onClearRuns, onSetAs
           {cat.loading ? 'Loading model catalogue…' : (
             <>
               {cat.source === 'live'
-                ? <span>📡 <b>Live catalogue</b> from {providerId} · fetched {fmtWhen(cat.fetchedAt)} · {cat.models.length} models ({cat.models.filter((m) => m.free).length} free, {cat.models.filter((m) => m.tools).length} tool-capable)</span>
-                : <span title={cat.error || ''}>🗂️ <b>Offline snapshot</b> from {fmtWhen(cat.fetchedAt)} · {cat.models.length} models ({cat.models.filter((m) => m.free).length} free) — live catalogue unavailable{cat.error ? ` (${String(cat.error).slice(0, 110)}${String(cat.error).length > 110 ? '…' : ''})` : ''}. The Testing Centre always prefers the live list.</span>}
+                ? <span>📡 <b>Live catalogue</b> from {providerId} · fetched {fmtWhen(cat.fetchedAt)} · {cat.models.length} free models ({cat.models.filter((m) => m.tools).length} tool-capable) · <b>free models only</b> — paid models are hidden here</span>
+                : <span title={cat.error || ''}>🗂️ <b>Offline snapshot</b> from {fmtWhen(cat.fetchedAt)} · {cat.models.length} free models · <b>free models only</b> — paid models are hidden here. Live catalogue unavailable{cat.error ? ` (${String(cat.error).slice(0, 110)}${String(cat.error).length > 110 ? '…' : ''})` : ''}. The Testing Centre always prefers the live list.</span>}
               <button className="btn ghost small" onClick={refreshCatalogue} disabled={cat.loading}>↻ Refresh</button>
             </>
           )}
