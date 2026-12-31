@@ -5,6 +5,8 @@ import { PROVIDERS, ROLE_PERSONAS, askAgent, escapeHtml } from './brain.js';
 import { LS_KEY, rand, pick, roleOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout } from './store.js';
 import { Stat, TownMap, AgentDrawer, AreasPanel, AreaDrawer, HallModal, BrainPanel, AddAgentModal } from './components.jsx';
 import { ToolLibraryModal } from './tools-ui.jsx';
+import { ModelCentreModal } from './testing-ui.jsx';
+import { MAX_RUNS } from './bench.js';
 import {
   checkToolCall, executeToolCall, makeLogEntry, previewResult, appendToolLog, addPendingCall, removePendingCall,
   setToolOverride, upsertCustomTool, removeCustomTool, setAgentGrant, appendDraft, importToolPack,
@@ -69,6 +71,7 @@ function Village() {
   const [toast, setToast] = useState('');
   const [showAdd, setShowAdd] = useState(false);
   const [showTools, setShowTools] = useState(false);
+  const [showCentre, setShowCentre] = useState(false);
   const liveBusy = React.useRef(new Set());
   const townRef = React.useRef(town);
   townRef.current = town;
@@ -638,6 +641,7 @@ function Village() {
           <button className="btn" onClick={() => setShowAdd(true)}>＋ Add your own AI agent</button>
           <button className="btn gold" data-open-hall onClick={() => setShowHall(true)}>🏛️ Town Hall {stats.reports ? `(${stats.reports})` : ''}</button>
           <button className="btn" data-open-tools onClick={() => setShowTools(true)}>🧰 Tool Library{(town.toolPending || []).length ? ` (${town.toolPending.length} 🔔)` : ''}</button>
+          <button className="btn" data-open-centre onClick={() => setShowCentre(true)}>🧪 Testing Centre</button>
           <button className="btn ghost" onClick={() => setTown(t => ({ ...t, running: !t.running }))}>{town.running ? '⏸ Pause' : '▶ Run'}</button>
           {town.sleeping && <button className="btn" onClick={wakeNow}>☀️ Wake town</button>}
           <button className="btn ghost" onClick={resetTown}>↺ New town</button>
@@ -841,6 +845,13 @@ function Village() {
           onClearLog={() => setTown(t => ({ ...t, toolLog: [] }))}
           onClearQueue={() => setTown(t => ({ ...t, publishQueue: [] }))}
           onRemoveDraft={(id) => setTown(t => ({ ...t, publishQueue: (t.publishQueue || []).filter(d => d.id !== id) }))}
+        />
+      )}
+      {showCentre && (
+        <ModelCentreModal town={town} onClose={() => setShowCentre(false)}
+          onAddRun={(run) => setTown(t => ({ ...t, modelLab: { runs: [run, ...(t.modelLab?.runs || [])].slice(0, MAX_RUNS) } }))}
+          onClearRuns={() => setTown(t => ({ ...t, modelLab: { runs: [] } }))}
+          onSetAssignment={(agentId, assignment) => setTown(t => ({ ...t, agents: t.agents.map(a => a.id === agentId ? { ...a, modelAssignment: assignment } : a) }))}
         />
       )}
       {toast && <div className="toast">{toast}</div>}
