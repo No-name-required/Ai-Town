@@ -84,7 +84,7 @@ function freshState() {
     brainLog: [],
     // Shared tool library (Phase 1): custom tool defs + overrides, per-call
     // execution log, calls waiting for approval, and the local publish queue.
-    toolRegistry: { overrides: {}, custom: [] },
+    toolRegistry: { overrides: {}, custom: [], runner: [], runnerInfo: null },
     toolLog: [], toolPending: [], publishQueue: [],
     // Model Testing Centre: benchmark runs (real and simulated) saved on this device.
     modelLab: { runs: [] },
@@ -135,6 +135,9 @@ function loadState() {
     s.ledger = Array.isArray(s.ledger) ? s.ledger.filter(x => x && x.text) : [];
     // Shared tool library: old saves simply get an empty registry, log and queue
     s.toolRegistry = normToolRegistry(s.toolRegistry);
+    // Runner tools are per-visit: the app fetches a fresh catalog from GET /api/tools.
+    s.toolRegistry.runner = [];
+    s.toolRegistry.runnerInfo = null;
     s.toolLog = normToolLog(s.toolLog);
     s.toolPending = normToolPending(s.toolPending);
     s.publishQueue = normQueue(s.publishQueue);
