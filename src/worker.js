@@ -6,6 +6,14 @@
 // Intended flow: Provider → Model Gateway → Agent → Approved Tools → Results → Town Hall
 // Adding another provider later = add an entry to PROVIDERS (and a normaliser
 // if its catalogue uses a different shape). Agent logic stays untouched.
+//
+// Phase 3A adds the Tool Runner on the same Worker (src/runner.js):
+//   GET  /api/tools      catalog of server-side runner tools + connection status
+//   POST /api/tools/run  run one catalog tool (same-origin, allowlisted hosts,
+//                        rate limited, validated args, structured errors)
+// The existing gateway routes above are unchanged.
+
+import { listRunnerTools, runRunnerTool, checkRunnerRateLimit, RunnerError } from './runner.js';
 
 const PROVIDERS = {
   openrouter: {
@@ -37,7 +45,7 @@ function keyOf(env, p) {
 }
 
 // ── catalogue normalisation (never hardcodes models; whatever the provider
-//    currently lists is what the Testing Centre sees) ───────────────────────
+//    currently lists is what the Testing Centre sees) ────────────────────────
 function normalizeModel(m, providerId) {
   const p = m?.pricing || {};
   const sp = Array.isArray(m?.supported_parameters) ? m.supported_parameters : [];
@@ -201,6 +209,44 @@ async function handleChat(request, env, url) {
   } finally { clearTimeout(timer); }
 }
 
+// ── Tool Runner (Phase 3A): catalog + same-origin execution ─────────────────
+const RUN_BODY_BYTES = 24 * 1024;
+
+async function handleToolCatalog(env, url) {
+  try {
+    const { tools, info } = await listRunnerTools(env);
+    return json({ ok: true, tools, info: { httpAllowConfigured: info.httpAllowConfigured, httpHosts: info.httpHosts, mcpServers: info.mcpServers } });
+  } catch (err) {
+    return fail(502, 'runner_error', `Could not build the tool catalog. (${String(err?.message || err).slice(0, 200)})`);
+  }
+}
+
+async function handleToolRun(request, env, url) {
+  const origin = request.headers.get('Origin');
+  if (origin && origin !== url.origin) return fail(403, 'forbidden_origin', 'Cross-origin requests are not allowed.');
+  const declared = Number(request.headers.get('Content-Length') || 0);
+  if (declared > RUN_BODY_BYTES) return fail(413, 'too_large', 'Request body is too large.');
+  const raw = await request.text();
+  if (raw.length > RUN_BODY_BYTES) return fail(413, 'too_large', 'Request body is too large.');
+  let body;
+  try { body = JSON.parse(raw); } catch { return fail(400, 'bad_json', 'Request body must be valid JSON.'); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(400, 'bad_request', 'Body must be a JSON object like { "toolId": "http.fetch", "args": { … } }.');
+  const toolId = typeof body.toolId === 'string' ? body.toolId.trim() : '';
+  if (!toolId || toolId.length > 64) return fail(400, 'bad_request', 'toolId is required.');
+  const args = body.args ?? {};
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return fail(400, 'bad_request', 'args must be a JSON object.');
+  const limited = checkRunnerRateLimit();
+  if (!limited.ok) return json({ ok: false, error: limited.code, message: limited.message, retryAfter: limited.retryAfter }, 429, { 'Retry-After': String(limited.retryAfter) });
+  const started = Date.now();
+  try {
+    const out = await runRunnerTool(env, toolId, args);
+    return json({ ok: true, toolId, runtime: out.runtime, ms: Date.now() - started, result: out.result });
+  } catch (err) {
+    if (err instanceof RunnerError) return fail(err.status || 502, err.code, err.message);
+    return fail(502, 'runner_error', `The tool runner failed. (${String(err?.message || err).slice(0, 200)})`);
+  }
+}
+
 async function handleApi(request, env, url) {
   const path = url.pathname;
   const method = request.method.toUpperCase();
@@ -231,6 +277,14 @@ async function handleApi(request, env, url) {
   if (path === '/api/chat') {
     if (method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.');
     return handleChat(request, env, url);
+  }
+  if (path === '/api/tools') {
+    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');
+    return handleToolCatalog(env, url);
+  }
+  if (path === '/api/tools/run') {
+    if (method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.');
+    return handleToolRun(request, env, url);
   }
   return fail(404, 'not_found', 'Unknown API route.');
 }
