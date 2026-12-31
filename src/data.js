@@ -51,7 +51,7 @@ export function makeAgents(counts = STARTER_ROLE_COUNTS) {
       });
     }
   }
-  return agents; // starter: 3 creators + 2 writers + 3 merch = 8 villagers → 3 areas (2–3 each); FULL_ROLE_COUNTS: 32
+  return agents; // starter: 3 creators + 3 writers + 3 merch = 9 villagers → 3 areas of 3; FULL_ROLE_COUNTS: 32
 }
 
 export const TOPICS = [
@@ -88,11 +88,11 @@ export const SHIRT_QUOTES = [
   'PENNY DID THE MATHS',
 ];
 
-// Village sizes. A brand-new (first-time) village starts small: 8 villagers in
-// 3 areas of 2–3 houses each. The roles kept in the starter set are the ones
+// Village sizes. A brand-new (first-time) village starts small: 9 villagers in
+// 3 areas of 3 houses each. The roles kept in the starter set are the ones
 // the simulation needs to run (creator + writer to post, merch to make shirts)
 // so a first-time village is small but alive.
-export const STARTER_ROLE_COUNTS = { creator: 3, writer: 2, merch: 3 };
+export const STARTER_ROLE_COUNTS = { creator: 3, writer: 3, merch: 3 };
 
 // The original full village (32 villagers) is preserved exactly as it was and
 // can still be created on demand: makeAgents(FULL_ROLE_COUNTS). Existing saved
