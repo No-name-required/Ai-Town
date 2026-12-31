@@ -443,7 +443,7 @@ function AddAgentModal({ areas, onClose, onAdd }) {
           {provider !== 'ollama' && provider !== 'demo' && (
             <label className="check"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} /> Remember key on this device (otherwise this tab only)</label>
           )}
-        </>)} 
+        </>)}
         <button className="btn" type="submit">Move them into the village 🏡</button>
       </form>
     </div>
