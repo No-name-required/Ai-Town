@@ -45,7 +45,7 @@ function AgentToolsPanel({ agent, town, onSetGrant }) {
           );
         })}
       </div>
-      <p className="muted small">Assignments are saved now. Models start requesting these tools on their own in Phase 2 — until then you can test any granted tool from the 🧰 Tool Library.</p>
+      <p className="muted small">Models can request these tools during agent runs (each call still goes through the permission mode above), and you can test any granted tool from the 🧰 Tool Library. 🟢 Browser-JS tools run in this page; 🌐 HTTP and 🔌 MCP tools run server-side in the Worker’s tool runner when it offers them; 🐍 Python/FFmpeg need a separate runner host that is not connected yet.</p>
     </section>
   );
 }
@@ -69,7 +69,7 @@ function ToolLibraryModal({ town, onClose, onOverride, onUpsertTool, onRemoveToo
       <section className="modal tool-modal" onClick={e => e.stopPropagation()} aria-label="Tool Library">
         <button type="button" className="close" onClick={onClose} aria-label="Close">✕</button>
         <h3>🧰 Tool Library</h3>
-        <p className="muted small">Shared tools that live outside any AI model: add, remove and configure them here, assign them to agents, and check every call in the log. Browser-JS tools run right here in the page; runner tools (Python, FFmpeg, external APIs, MCP) plug into the same registry in Phase 3.</p>
+        <p className="muted small">Shared tools that live outside any AI model: add, remove and configure them here, assign them to agents, and check every call in the log. 🟢 Browser-JS tools run right here in the page. 🌐 Runner HTTP (allowlisted URLs) and 🔌 MCP tools run server-side in the village Worker’s tool runner — available once the Worker is configured for them. 🐍 Python/FFmpeg tools need a separate runner host, which is not connected yet.</p>
         <nav className="tool-tabs" role="tablist">
           {tabs.map(([id, label]) => (
             <button key={id} type="button" role="tab" data-tool-tab={id} className={tab === id ? 'on' : ''} onClick={() => setTab(id)}>{label}</button>
@@ -99,6 +99,8 @@ function ToolsTab({ town, tools: toolsProp, onOverride, onUpsertTool, onRemoveTo
   const [formErr, setFormErr] = useState('');
 
   const tryTool = tools.find(t => t.id === tryToolId) || null;
+  const runnerInfo = town.toolRegistry?.runnerInfo || null;
+  const runnerTools = tools.filter(t => t.runtime !== 'browser-js');
 
   function openTry(tool) {
     const granted = agents.find(a => a.tools?.[tool.id]?.enabled) || agents[0];
@@ -146,6 +148,12 @@ function ToolsTab({ town, tools: toolsProp, onOverride, onUpsertTool, onRemoveTo
 
   return (
     <div className="tool-pane">
+      <p className="muted small runner-status" data-runner-status>
+        {runnerInfo?.connected
+          ? <>🔌 Tool runner: <b>online</b> · 🌐 HTTP allowlist: {runnerInfo.httpHosts} host{runnerInfo.httpHosts === 1 ? '' : 's'}{runnerInfo.httpHosts ? '' : ' (not configured — set RUNNER_HTTP_ALLOW on the Worker)'} · 🔌 MCP servers: {runnerInfo.mcpServers} · {runnerTools.length} runner tool{runnerTools.length === 1 ? '' : 's'} offered right now</>
+          : <>🔌 Tool runner: <b>offline</b> — the Worker’s tool catalog did not answer, so 🌐 HTTP and 🔌 MCP tools are unavailable right now. 🟢 Browser-JS tools still work.</>}
+        {' '}· 🐍 Python/FFmpeg: runner required, not yet available
+      </p>
       {tryTool && (
         <div className="tool-try" data-tool-try>
           <div className="tool-try-head">
@@ -165,7 +173,9 @@ function ToolsTab({ town, tools: toolsProp, onOverride, onUpsertTool, onRemoveTo
           </div>
           <div className="tool-try-actions">
             <button type="button" className="btn small" disabled={tryBusy} onClick={runTry} data-try-run>{tryBusy ? 'Running…' : '▶ Run with permissions'}</button>
-            {tryTool.runtime !== 'browser-js' && <span className="muted small">Needs the runner service (Phase 3) — this call can only be logged as “runner offline”.</span>}
+            {tryTool.runtime !== 'browser-js' && (typeof tryTool.run === 'function'
+              ? <span className="muted small">Runs server-side through the Worker’s tool runner — permission mode and agent grants are checked first, then the Worker validates the arguments and limits again.</span>
+              : <span className="muted small">Runner offline — this tool is not offered by the Worker right now, so the call is refused and logged as “runner offline”.</span>)}
           </div>
           {tryOut && (
             <div className={`tool-result st-${tryOut.status}`} data-try-result>
@@ -206,7 +216,7 @@ function ToolsTab({ town, tools: toolsProp, onOverride, onUpsertTool, onRemoveTo
       )}
 
       <div className="tool-toolbar">
-        <span className="muted small">{tools.length} tools · {tools.filter(t => t.enabled).length} enabled · {tools.filter(t => t.runtime === 'browser-js').length} runnable in the browser</span>
+        <span className="muted small">{tools.length} tools · {tools.filter(t => t.enabled).length} enabled · {tools.filter(t => t.runtime === 'browser-js').length} runnable in the browser · {runnerTools.length} via the tool runner</span>
         {!form && <button type="button" className="btn small" data-add-tool onClick={openAdd}>＋ Add custom JS tool</button>}
       </div>
 
