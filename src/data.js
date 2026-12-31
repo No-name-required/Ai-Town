@@ -18,7 +18,7 @@ export const ROLES = [
 const FIRST = ['Maya','Leo','Zoe','Finn','Ivy','Omar','Nina','Kai','Lena','Ravi','Sana','Tom','Ada','Milo','Rhea','Jude','Pia','Ezra','Noor','Cleo','Hugo','Tara','Ben','Lila','Sam','Anya','Rex','June','Ollie','Mira','Cole','Dana'];
 const LAST  = ['Park','Reyes','Kim','Ahmed','Lopez','Singh','Nguyen','Brown','Garcia','Khan','Muller','Rossi','Dubois','Petrov','Tanaka','Ali','Costa','Weber','Nair','Santos'];
 
-export function makeAgents() {
+export function makeAgents(counts = STARTER_ROLE_COUNTS) {
   const agents = [];
   let fi = 0;
   const used = new Set();
@@ -32,7 +32,7 @@ export function makeAgents() {
     return name;
   };
   for (const role of ROLES) {
-    const count = STARTER_ROLE_COUNTS[role.id] || 0;
+    const count = counts[role.id] || 0;
     for (let i = 0; i < count; i++) {
       const name = role.id === 'bank' && i === 0 ? 'Penny' : nextName();
       agents.push({
@@ -51,7 +51,7 @@ export function makeAgents() {
       });
     }
   }
-  return agents; // 3 creators + 2 writers + 3 merch = 8 villagers → 3 areas (2–3 each)
+  return agents; // starter: 3 creators + 2 writers + 3 merch = 8 villagers → 3 areas (2–3 each); FULL_ROLE_COUNTS: 32
 }
 
 export const TOPICS = [
@@ -88,10 +88,17 @@ export const SHIRT_QUOTES = [
   'PENNY DID THE MATHS',
 ];
 
-// Starter village size: 8 villagers in 3 areas of 2–3 houses each. The roles
-// kept here are the ones the simulation needs to run (creator + writer to post,
-// merch to make shirts) so a first-time village is small but alive.
+// Village sizes. A brand-new (first-time) village starts small: 8 villagers in
+// 3 areas of 2–3 houses each. The roles kept in the starter set are the ones
+// the simulation needs to run (creator + writer to post, merch to make shirts)
+// so a first-time village is small but alive.
 export const STARTER_ROLE_COUNTS = { creator: 3, writer: 2, merch: 3 };
+
+// The original full village (32 villagers) is preserved exactly as it was and
+// can still be created on demand: makeAgents(FULL_ROLE_COUNTS). Existing saved
+// villages are never touched by the smaller starter default — they keep every
+// villager, area and assignment they already have.
+export const FULL_ROLE_COUNTS = { bank: 2, creator: 6, writer: 6, research: 6, merch: 4, ads: 6, manager: 2 };
 
 // ── Areas (neighbourhoods) ──────────────────────────────────────────────────
 // Every house belongs to an area of 2–3 villagers. Each area has its own task
