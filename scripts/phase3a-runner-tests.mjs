@@ -248,6 +248,156 @@ const mcpEnv = (servers, extra = {}) => ({ RUNNER_MCP_SERVERS: JSON.stringify(se
   resetRunnerCache();
   const mSilent = mcpMock({ silent: true });
   r = await expectError(() => runRunnerTool(env, 'mcp.weather.get_weather', { city: 'Oslo' }, mSilent.f, { mcpTimeoutMs: 30 }), 'timeout', 504);
+  check('silent MCP server → timeout 504', r.ok && /timed out/i.test(r.detail), r.detail);
+  // agent-supplied server addresses are impossible: tool ids only, no URL args
+  r = await expectError(() => runRunnerTool(env, 'mcp.https://evil.test/x', {}, m2.f), 'unknown_tool', 404);
+  check('arbitrary MCP addresses as tool ids are refused', r.ok, r.detail);
+  // legacy python/ffmpeg ids refused by the runner
+  r = await expectError(() => runRunnerTool(env, 'py.run', {}, m2.f), 'unknown_tool', 404);
+  check('python/FFmpeg ids are not handled by this runner', r.ok, r.detail);
+}
+
+// ── 6. Worker routes (mock fetch) ───────────────────────────────────────────
+group('6. Worker /api/tools + /api/tools/run routes');
+{
+  resetRunnerRateLimit();
+  const call = (path, init, env = {}) => worker.fetch(new Request('https://village.test' + path, init), env);
+  const post = (body, headers = {}, env = {}) => call('/api/tools/run', { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) }, env);
+
+  let res = await call('/api/tools', {}, {});
+  let data = await res.json();
+  check('GET /api/tools (unconfigured) → ok, no tools, status flags', res.status === 200 && data.ok === true && data.tools.length === 0 && data.info.httpAllowConfigured === false && data.info.httpHosts === 0 && data.info.mcpServers === 0, JSON.stringify(data.info));
+
+  res = await call('/api/tools', {}, ENV_HTTP);
+  data = await res.json();
+  const m = data.tools.find((t) => t.id === HTTP_FETCH_ID);
+  check('GET /api/tools (HTTP allowlist set) offers http.fetch manifest', data.tools.length === 1 && m?.runtime === 'runner-http' && m?.approval === 'ask' && !!m?.inputSchema?.required?.includes('url'), `id=${m?.id} runtime=${m?.runtime}`);
+  check('manifest does not leak header names or config internals', !JSON.stringify(data).includes('RUNNER_HTTP_ALLOW'), 'clean');
+
+  res = await call('/api/tools/run', {}, ENV_HTTP);
+  check('GET /api/tools/run → 405 method_not_allowed', res.status === 405, `${res.status}`);
+  res = await post({ toolId: HTTP_FETCH_ID, args: { url: 'https://api.example.com/x' } }, { Origin: 'https://evil.test' }, ENV_HTTP);
+  data = await res.json();
+  check('cross-origin POST /api/tools/run → 403 forbidden_origin', res.status === 403 && data.error === 'forbidden_origin', JSON.stringify(data));
+  res = await post('{not json', {}, ENV_HTTP);
+  check('bad JSON → 400 bad_json', res.status === 400 && (await res.json()).error === 'bad_json', `${res.status}`);
+  res = await post({ toolId: HTTP_FETCH_ID, args: [1, 2] }, {}, ENV_HTTP);
+  check('non-object args → 400 bad_request', res.status === 400 && (await res.json()).error === 'bad_request', `${res.status}`);
+  res = await post({ args: {} }, {}, ENV_HTTP);
+  check('missing toolId → 400 bad_request', res.status === 400 && (await res.json()).error === 'bad_request', `${res.status}`);
+  res = await post('x'.repeat(26000), {}, ENV_HTTP);
+  check('oversized body → 413 too_large', res.status === 413 && (await res.json()).error === 'too_large', `${res.status}`);
+  res = await post({ toolId: 'nope.tool', args: {} }, {}, ENV_HTTP);
+  data = await res.json();
+  check('unknown/unapproved tool → 404 unknown_tool (structured)', res.status === 404 && data.ok === false && data.error === 'unknown_tool' && typeof data.message === 'string', JSON.stringify(data).slice(0, 120));
+  res = await post({ toolId: 'py.analyze', args: {} }, {}, ENV_HTTP);
+  check('python tool id → 404 unknown_tool', res.status === 404 && (await res.json()).error === 'unknown_tool', `${res.status}`);
+  res = await post({ toolId: HTTP_FETCH_ID, args: { url: 'https://api.example.com/x' } }, {}, {});
+  data = await res.json();
+  check('http.fetch without allowlist config → 503 runner_not_configured', res.status === 503 && data.error === 'runner_not_configured', JSON.stringify(data).slice(0, 120));
+
+  // success through the route with a stubbed upstream
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async () => jsonRes({ answer: 42 });
+  try {
+    res = await post({ toolId: HTTP_FETCH_ID, args: { url: 'https://api.example.com/x' } }, {}, ENV_HTTP);
+    data = await res.json();
+    check('POST /api/tools/run executes an allowlisted HTTP tool → structured success', res.status === 200 && data.ok === true && data.toolId === HTTP_FETCH_ID && data.runtime === 'runner-http' && data.result?.body?.answer === 42 && typeof data.ms === 'number', JSON.stringify(data).slice(0, 150));
+    res = await post({ toolId: HTTP_FETCH_ID, args: { url: 'https://evil.test/x' } }, {}, ENV_HTTP);
+    data = await res.json();
+    check('POST /api/tools/run blocks an unapproved destination → 403 host_not_allowed', res.status === 403 && data.ok === false && data.error === 'host_not_allowed', JSON.stringify(data).slice(0, 130));
+    res = await post({ toolId: HTTP_FETCH_ID, args: {} }, {}, ENV_HTTP);
+    data = await res.json();
+    check('POST /api/tools/run rejects invalid args → 400 invalid_args', res.status === 400 && data.error === 'invalid_args', JSON.stringify(data).slice(0, 130));
+  } finally { globalThis.fetch = savedFetch; }
+
+  // MCP catalog + run through the routes
+  resetRunnerCache();
+  const mm = mcpMock();
+  const savedFetch2 = globalThis.fetch;
+  globalThis.fetch = (url, init) => mm.f(url, init);
+  try {
+    res = await call('/api/tools', {}, mcpEnv([SERVER_WEATHER]));
+    const txt = await res.text();
+    data = JSON.parse(txt);
+    const mt = data.tools.find((t) => t.id === 'mcp.weather.get_weather');
+    check('GET /api/tools lists the approved MCP tool', res.status === 200 && mt?.runtime === 'mcp' && mt?.icon === '🔌' && data.info.mcpServers === 1, `id=${mt?.id}`);
+    check('GET /api/tools leaks no MCP URL, bearer token or gateway key', !txt.includes('mcp.example.com') && !txt.includes('tok-secret-123') && !txt.includes('sk-or-do-not-leak'), 'clean');
+    res = await post({ toolId: 'mcp.weather.get_weather', args: { city: 'Oslo' } }, {}, mcpEnv([SERVER_WEATHER]));
+    data = await res.json();
+    check('POST /api/tools/run calls the MCP tool → structured result', res.status === 200 && data.ok === true && data.runtime === 'mcp' && data.result?.text === 'weather for Oslo: sunny', JSON.stringify(data).slice(0, 150));
+    res = await post({ toolId: 'mcp.weather.get_weather', args: {} }, {}, mcpEnv([SERVER_WEATHER]));
+    data = await res.json();
+    check('POST /api/tools/run validates MCP args → 400 invalid_args', res.status === 400 && data.error === 'invalid_args', JSON.stringify(data).slice(0, 130));
+    res = await post({ toolId: 'mcp.weather.get_weather', args: { city: 'Oslo' } }, {}, { RUNNER_MCP_SERVERS: JSON.stringify([SERVER_WEATHER]) });
+    data = await res.json();
+    check('POST /api/tools/run with a missing secret → 503 missing_credentials (no secret echoed)', res.status === 503 && data.error === 'missing_credentials' && !JSON.stringify(data).includes('sk-or-do-not-leak'), JSON.stringify(data).slice(0, 130));
+  } finally { globalThis.fetch = savedFetch2; resetRunnerCache(); }
+
+  // rate limit through the route
+  resetRunnerRateLimit();
+  let firstLimited = 0; let lastData = null;
+  for (let i = 1; i <= 31; i += 1) {
+    res = await post({ toolId: 'nope.tool', args: {} }, {}, ENV_HTTP);
+    if (res.status === 429) { firstLimited = i; lastData = await res.json(); check('rate-limited response carries Retry-After', Number(res.headers.get('Retry-After')) >= 1, `Retry-After=${res.headers.get('Retry-After')}`); break; }
+  }
+  check('rate limit stops the 31st run in a minute → 429 rate_limited', firstLimited === 31 && lastData?.error === 'rate_limited' && lastData?.retryAfter >= 1, `first 429 at request ${firstLimited}: ${JSON.stringify(lastData)}`);
+  resetRunnerRateLimit();
+  const rl = checkRunnerRateLimit(1000); for (let i = 0; i < 29; i += 1) checkRunnerRateLimit(1000);
+  const rl2 = checkRunnerRateLimit(1001); const rl3 = checkRunnerRateLimit(1000 + 60000);
+  check('rate bucket resets after 60s', rl.ok && rl2.ok === false && rl3.ok === true, `first=${rl.ok} 31st=${rl2.ok} next-window=${rl3.ok}`);
+  resetRunnerRateLimit();
+
+  // existing gateway routes untouched
+  res = await call('/api/health', {}, {});
+  data = await res.json();
+  check('existing /api/health unchanged', res.status === 200 && data.ok === true && data.gateway === true, JSON.stringify(data).slice(0, 90));
+  res = await call('/api/providers', {}, {});
+  data = await res.json();
+  check('existing /api/providers unchanged', res.status === 200 && data.ok === true && data.providers[0].id === 'openrouter' && data.providers[0].configured === false, `providers=${data.providers?.length}`);
+  res = await call('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://evil.test' }, body: '{}' }, {});
+  data = await res.json();
+  check('existing /api/chat still rejects cross-origin → 403 forbidden_origin', res.status === 403 && data.error === 'forbidden_origin', JSON.stringify(data));
+  res = await call('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{bad' }, {});
+  check('existing /api/chat still validates JSON → 400 bad_json', res.status === 400 && (await res.json()).error === 'bad_json', `${res.status}`);
+  res = await call('/api/nope', {}, {});
+  check('unknown /api/* route still 404 not_found', res.status === 404 && (await res.json()).error === 'not_found', `${res.status}`);
+}
+
+// ── 7. Client gate + registry (runner tools through checkToolCall) ──────────
+group('7. Client gate — permission modes, grants, logs');
+const HTTP_MANIFEST = { id: HTTP_FETCH_ID, name: 'Fetch URL (runner)', icon: '🌐', category: 'Runner · HTTP', runtime: 'runner-http', approval: 'ask', timeoutMs: 30000, description: 'Fetch an allowlisted URL server-side.', inputSchema: { type: 'object', properties: { url: { type: 'string' }, method: { type: 'string', enum: ['GET', 'POST'] }, body: { type: 'string' } }, required: ['url'] } };
+const RUNNER_INFO = { httpAllowConfigured: true, httpHosts: 1, mcpServers: 0 };
+let baseTown = null; let runnerAgentId = '';
+{
+  baseTown = store.freshState();
+  check('starter village is intact: 9 agents in 3 areas of 3', baseTown.agents.length === 9 && baseTown.areas.length === 3 && baseTown.areas.every((a) => a.memberIds.length === 3), `${baseTown.agents.length} agents · ${baseTown.areas.map((a) => a.memberIds.length).join('/')}`);
+  runnerAgentId = baseTown.agents[0].id;
+  const withRunner = tools.setRunnerTools(baseTown, [HTTP_MANIFEST, { ...HTTP_MANIFEST, id: 'py.tool', runtime: 'runner-python' }, { ...HTTP_MANIFEST, id: 'Bad Id' }], RUNNER_INFO);
+  const list = tools.listTools(withRunner);
+  const ht = list.find((t) => t.id === HTTP_FETCH_ID);
+  check('runner catalog merged into listTools with a callable handler', !!ht && ht.runner === true && typeof ht.run === 'function' && ht.approval === 'ask', `runtime=${ht?.runtime} approval=${ht?.approval}`);
+  check('server manifests for python/unknown runtimes are rejected', !list.some((t) => t.id === 'py.tool' || t.id === 'Bad Id'), `tools=${list.length}`);
+  check('runner status stored (connected, hosts, servers)', withRunner.toolRegistry.runnerInfo.connected === true && withRunner.toolRegistry.runnerInfo.httpHosts === 1, JSON.stringify(withRunner.toolRegistry.runnerInfo));
+  check('offline catalog keeps browser-JS tools and shows offline status', tools.listTools(tools.setRunnerTools(baseTown, [], null)).length === 6 && tools.setRunnerTools(baseTown, [], null).toolRegistry.runnerInfo.connected === false, 'connected=false');
+
+  const grant = (mode, town = withRunner, toolId = HTTP_FETCH_ID) => {
+    let t = tools.setAgentGrant(town, runnerAgentId, toolId, { enabled: true, mode });
+    if (toolId === HTTP_FETCH_ID) t = tools.setRunnerTools(t, [HTTP_MANIFEST], RUNNER_INFO);
+    return t;
+  };
+  // NOTE: setAgentGrant/setToolOverride go through normRegistry, which must keep the runner catalog
+  const grantedAuto = grant('auto');
+  check('registry transitions keep runner tools + status', tools.listTools(grantedAuto).some((t) => t.id === HTTP_FETCH_ID) && grantedAuto.toolRegistry.runnerInfo?.connected === true, 'kept');
+  const args = { url: 'https://api.example.com/x' };
+  let g = tools.checkToolCall(withRunner, { agentId: runnerAgentId, toolId: HTTP_FETCH_ID, args });
+  check('ungranted runner tool → denied not_assigned', g.decision === 'deny' && g.code === 'not_assigned', g.code);
+  g = tools.checkToolCall(grantedAuto, { agentId: runnerAgentId, toolId: HTTP_FETCH_ID, args });
+  check('granted + auto → run', g.decision === 'run' && g.tool?.runtime === 'runner-http', g.decision);
+  const grantedAsk = grant('ask');
+  g = tools.checkToolCall(grantedAsk, { agentId: runnerAgentId, toolId: HTTP_FETCH_ID, args });
+  check('granted + ask → pending (needs_approval)', g.decision === 'pending' && g.code === 'needs_approval', g.code);
+  g = tools.checkToolCall(grantedAsk, { agentId: runnerAgentId, toolId: HTTP_FETCH_ID, args, approved: true });
   check('approved ask-mode call → run', g.decision === 'run', g.decision);
   const grantedDeny = grant('deny');
   g = tools.checkToolCall(grantedDeny, { agentId: runnerAgentId, toolId: HTTP_FETCH_ID, args });
