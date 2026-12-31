@@ -122,14 +122,14 @@ function AgentDrawer({ agent, town, onClose, onRename, onSaveCfg, onRemove, onMo
           <button className="btn small" onClick={() => { if (name.trim()) onRename(name.trim()); }}>Save name</button></span>
         </label>
         <p className="muted small">Agents mostly choose their own tasks at {town.autonomy}% autonomy. Send the town an order from the control panel and the Manager will hand it out.</p>
-        {onRemove && <button className="btn ghost danger" onClick={onRemove}>Move out of the village</button>}
+        {onRemove && <button className="btn ghost danger" data-delete-house onClick={onRemove}>🗑 Delete this house — move out of the village</button>}
       </aside>
     </div>
   );
 }
 
 // ── Areas strip under the map ───────────────────────────────────────────────
-function AreasPanel({ town, selectedAreaId, onSelectArea, onSelectAgent, onSetTask, onSetLeader, onSetName, onReport, reporting, onShuffle }) {
+function AreasPanel({ town, selectedAreaId, onSelectArea, onSelectAgent, onSetTask, onSetLeader, onSetName, onReport, reporting, onShuffle, onDeleteArea }) {
   const areas = town.areas || [];
   const byId = new Map(town.agents.map(a => [a.id, a]));
   return (
@@ -163,6 +163,7 @@ function AreasPanel({ town, selectedAreaId, onSelectArea, onSelectAgent, onSetTa
               {ar.note && <p className="area-note">🏛️ Latest: “{ar.note}”</p>}
               <button type="button" className="btn small" disabled={reporting && reporting.has(ar.id)} onClick={() => onReport(ar.id)}>{reporting && reporting.has(ar.id) ? `${leader && isDemo(leader) ? '🎭' : '🤖'} Writing live report…` : leader && brainReady(leader) ? (isDemo(leader) ? '🎭 Report to Town Hall (demo brain)' : '🤖 Report to Town Hall (live AI)') : '🏛️ Report to Town Hall'}</button>
               <button type="button" className="btn ghost small" onClick={() => { const n = window.prompt('Rename this area:', ar.name); if (n && n.trim()) onSetName(ar.id, n.trim()); }}>✏️ Rename area</button>
+              {onDeleteArea && <button type="button" className="btn ghost small danger" data-delete-area={ar.id} title={`Delete ${ar.name} and its ${members.length} house${members.length === 1 ? '' : 's'}`} onClick={() => onDeleteArea(ar.id)}>🗑 Delete area</button>}
             </article>
           );
         })}
@@ -172,7 +173,7 @@ function AreasPanel({ town, selectedAreaId, onSelectArea, onSelectAgent, onSetTa
 }
 
 // ── Area drawer ─────────────────────────────────────────────────────────────
-function AreaDrawer({ area, town, onClose, onSelectAgent, onSetTask, onSetLeader, onSetName, onReport, reporting }) {
+function AreaDrawer({ area, town, onClose, onSelectAgent, onSetTask, onSetLeader, onSetName, onReport, reporting, onDeleteArea }) {
   const [task, setTask] = React.useState(area.task || '');
   const [name, setName] = React.useState(area.name || '');
   React.useEffect(() => setTask(area.task || ''), [area.id, area.task]);
@@ -216,6 +217,7 @@ function AreaDrawer({ area, town, onClose, onSelectAgent, onSetTask, onSetLeader
           ))}
         </div>
         <button className="btn" data-report-now style={{ width: '100%', marginTop: 14 }} disabled={reporting && reporting.has(area.id)} onClick={() => onReport(area.id)}>{reporting && reporting.has(area.id) ? `${leader && isDemo(leader) ? '🎭' : '🤖'} Writing live report…` : leader && brainReady(leader) ? (isDemo(leader) ? '🎭 Ask leader to write a demo report' : '🤖 Ask leader to write a live report') : '🏛️ Report to Town Hall now'}</button>
+        {onDeleteArea && <button className="btn ghost small danger" data-delete-area={area.id} style={{ width: '100%', marginTop: 10 }} onClick={() => onDeleteArea(area.id)}>🗑 Delete this area and its {members.length} house{members.length === 1 ? '' : 's'}</button>}
         {area.note && <p className="muted small" style={{ marginTop: 10 }}>Latest report: “{area.note}”</p>}
         {area.reports?.length > 0 && (
           <>
@@ -427,7 +429,8 @@ function AddAgentModal({ onClose, onAdd }) {
           {provider !== 'ollama' && provider !== 'demo' && (
             <label className="check"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} /> Remember key on this device (otherwise this tab only)</label>
           )}
-        </>)}<button className="btn" type="submit">Move them into the village 🏡</button>
+        </>)}
+        <button className="btn" type="submit">Move them into the village 🏡</button>
       </form>
     </div>
   );
