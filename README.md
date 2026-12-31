@@ -14,6 +14,13 @@ The site is served straight from this repo's `docs/` folder on the `master` bran
 - `docs/` is generated from `src/` with `npm run build` (Vite + Preact compat). If you rebuild, copy `dist/assets/*` over `docs/assets/`, point `docs/index.html` at the new CSS file, and re-split the JS bundle into the six `bundle-*.b64` chunks — don't overwrite `docs/` wholesale, or the custom `index.html`, `loader.js` and `.nojekyll` are lost.
 - The 🎭 demo brain works on the published site with no API key. Real AI keys are pasted only inside the app.
 
+## Deploy to Netlify
+
+`docs/` is a complete static site, and `netlify.toml` already tells Netlify to publish `docs/` with **no build command**. Two ways to deploy:
+
+1. **Import from GitHub** — app.netlify.com → Add new site → Import an existing project → GitHub → `No-name-required/Ai-Town`. The settings come from `netlify.toml` (publish `docs`, empty build command); click **Deploy site**. Every push to `master` then redeploys automatically.
+2. **Drag and drop** — on GitHub: Code → Download ZIP, unzip it, then drag the **`docs` folder itself** (the one containing `index.html`) onto app.netlify.com/drop. Don't drag the outer `Ai-Town-master` folder, or `index.html` ends up nested inside a subfolder and the site won't load at the root.
+
 ## Run locally
 
 Needs Node.js 18+.
