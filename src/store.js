@@ -1,6 +1,7 @@
 import { ROLES, makeAgents, buildAreas } from './data.js';
 import { normToolRegistry, normGrantMap, normToolLog, normToolPending, normQueue } from './tools.js';
 import { normModelLab, normModelAssignment } from './bench.js';
+import { emptyModelUsage, normModelUsage } from './agent-runtime.js';
 
 const LS_KEY = 'ai-village-v1';
 const rand = (a, b) => a + Math.random() * (b - a);
@@ -87,6 +88,9 @@ function freshState() {
     toolLog: [], toolPending: [], publishQueue: [],
     // Model Testing Centre: benchmark runs (real and simulated) saved on this device.
     modelLab: { runs: [] },
+    // Agent runtime (Phase 2): central usage tracking — totals, per-agent
+    // budget cycles / lifetime, per-model counts and a bounded run log.
+    modelUsage: emptyModelUsage(),
   };
 }
 
@@ -136,6 +140,8 @@ function loadState() {
     s.publishQueue = normQueue(s.publishQueue);
     // Model Testing Centre: old saves get an empty history
     s.modelLab = normModelLab(s.modelLab);
+    // Agent runtime usage: old saves get empty, corrupt counters are zeroed
+    s.modelUsage = normModelUsage(s.modelUsage);
     return { ...freshState(), ...s, running: true, sleeping: false };
   } catch { return freshState(); }
 }
