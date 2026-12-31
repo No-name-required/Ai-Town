@@ -20,7 +20,9 @@
 //     tracked separately and are always marked simulated:true.
 //   • Every tool request goes through checkToolCall(): auto → runs, ask →
 //     pending approval queue, deny/ungranted → refused and logged. Only
-//     granted, enabled, browser-js tools are ever offered to a model.
+//     granted, enabled, runnable tools are ever offered to a model — browser-JS
+//     tools, plus runner tools (HTTP / MCP) when the Worker's tool runner
+//     currently offers them (Phase 3A).
 //   • Pure state transitions: runAgentTask() returns the tool log entries,
 //     pending calls, drafts and usage record it produced; applyRuntimeChanges()
 //     merges them into the latest town without clobbering simulation ticks.
@@ -186,8 +188,11 @@ export function recordUsage(usage, rec) {
 }
 
 // ── tools offered to the model ──────────────────────────────────────────────
-// Only granted + enabled + browser-js tools are offered. 'auto' tools run
-// immediately, 'ask' tools go to the Approvals queue, 'deny' tools are hidden.
+// Only granted + enabled + runnable tools are offered: browser-js tools, and
+// runner tools (HTTP / MCP) that the Worker's tool runner currently lists (they
+// carry a handler that calls /api/tools/run). 'auto' tools run immediately,
+// 'ask' tools go to the Approvals queue, 'deny' tools are hidden — runner and
+// browser tools alike.
 // Provider APIs need simple function names, so "text.stats" → "text_stats";
 // nameToId maps the model's reply back to the real tool ID.
 export function toolNameFor(toolId) {
@@ -202,7 +207,7 @@ function buildOfferedTools(town, agent, getTool) {
     if (offered.length >= 16) break; // the Model Gateway accepts at most 16 tools
     if (!grant || grant.enabled !== true) continue;
     const tool = getTool(town, toolId);
-    if (!tool || tool.enabled === false || tool.runtime !== 'browser-js') continue;
+    if (!tool || tool.enabled === false || typeof tool.run !== 'function') continue;
     const mode = grant.mode && grant.mode !== 'default' ? grant.mode : tool.approval;
     if (mode !== 'auto' && mode !== 'ask') continue;
     let name = toolNameFor(toolId);
@@ -315,7 +320,7 @@ export async function runAgentTask(opts = {}) {
     return record({ status: 'budget_exhausted', errors: [{ code: 'budget_exhausted', message: `Usage budget reached (${budgetBefore.used.toLocaleString()} / ${budgetBefore.budget.toLocaleString()} tokens this cycle). Raise the budget or reset the cycle.` }] });
   }
 
-  // 3) Offer only granted, enabled, browser-js tools.
+  // 3) Offer only granted, enabled, runnable tools (browser-js, or runner tools the Worker currently offers).
   const lookup = typeof getTool === 'function' ? getTool : (t, id) => getRegistryTool(t, id) || (listTools ? listTools(t).find((x) => x.id === id) : null) || null;
   const { offered, nameToId } = buildOfferedTools(town, agent, lookup);
 
