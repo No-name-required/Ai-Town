@@ -11,6 +11,8 @@
 //   GET  /api/tools      catalog of server-side runner tools + connection status
 //   POST /api/tools/run  run one catalog tool (same-origin, allowlisted hosts,
 //                        rate limited, validated args, structured errors)
+// Phase 3B (M3) adds Python / FFmpeg tools from the separate runner host
+// (src/runner-host.js): RUNNER_HOST_URL + RUNNER_HOST_SECRET, signed requests.
 // The existing gateway routes above are unchanged.
 
 import { listRunnerTools, runRunnerTool, checkRunnerRateLimit, RunnerError } from './runner.js';
@@ -215,7 +217,13 @@ const RUN_BODY_BYTES = 24 * 1024;
 async function handleToolCatalog(env, url) {
   try {
     const { tools, info } = await listRunnerTools(env);
-    return json({ ok: true, tools, info: { httpAllowConfigured: info.httpAllowConfigured, httpHosts: info.httpHosts, mcpServers: info.mcpServers } });
+    return json({
+      ok: true, tools,
+      info: {
+        httpAllowConfigured: info.httpAllowConfigured, httpHosts: info.httpHosts, mcpServers: info.mcpServers,
+        runnerHostConfigured: info.runnerHostConfigured === true, runnerHostOnline: info.runnerHostOnline === true, runnerHostTools: info.runnerHostTools || 0,
+      },
+    });
   } catch (err) {
     return fail(502, 'runner_error', `Could not build the tool catalog. (${String(err?.message || err).slice(0, 200)})`);
   }
