@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchProviders, fetchModels, gatewayChat, fmtUsd, fmtTokens, fmtMs, fmtContext, pricePerMillion, fmtWhen } from './gateway.js';
 import { MAX_RUNS, MOCK_TOOL_NAME, runBenchmark, normModelAssignment, makeSimulatedCallChat } from './bench.js';
+import { runRuntimeSelfTests, draftAssignmentsFromRuns, budgetState } from './agent-runtime.js';
 import { roleOf } from './store.js';
 
 // ── small helpers ───────────────────────────────────────────────────────────
@@ -195,8 +196,254 @@ function AssignmentRow({ agent, areaName, models, runs, onSave }) {
   );
 }
 
+// ── agent runtime: usage, budgets, real/mock runs, self-tests (Phase 2) ─────
+const RT_STATUS = {
+  done: ['✅ done', 'st-done'], error: ['❌ failed', 'st-error'], rate_limited: ['⏳ rate limited', 'st-rate_limited'],
+  cancelled: ['⏹ cancelled', 'st-cancelled'], budget_exhausted: ['💸 budget reached', 'st-done_with_errors'],
+  not_assigned: ['not assigned', 'as-none'], not_approved: ['draft not approved', 'as-draft'],
+};
+const RT_TOOL_STATUS = { ok: '✓ ran', denied: '🚫 denied', pending: '🔔 awaiting approval', error: '✕ error', timeout: '⏱ timeout' };
+
+export function AgentRuntimePane({ town, configured, providerLabel, onRunTask, onResetBudget, onApplyDrafts }) {
+  const agents = town.agents || [];
+  const usage = town.modelUsage || {};
+  const approved = agents.filter((a) => a.modelAssignment?.approved);
+  const [agentId, setAgentId] = useState(() => (approved[0] || agents[0] || {}).id || '');
+  const [task, setTask] = useState('In one short paragraph, say what you are working on today and name one next step.');
+  const [simulated, setSimulated] = useState(false);
+  const [failPrimary, setFailPrimary] = useState(false);
+  const [callTool, setCallTool] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [result, setResult] = useState(null);
+  const [msg, setMsg] = useState('');
+  const [tests, setTests] = useState(null);
+  const [testing, setTesting] = useState(false);
+  const [sugMsg, setSugMsg] = useState('');
+
+  const agent = agents.find((a) => a.id === agentId) || null;
+  const totals = usage.totals || {};
+  const real = totals.real || {};
+  const mock = totals.mock || {};
+  const log = usage.log || [];
+  const pendingDrafts = agents.filter((a) => a.modelAssignment && !a.modelAssignment.approved).length;
+  const noAssignment = agents.filter((a) => !a.modelAssignment).length;
+  const aState = agent ? budgetState(agent, usage) : null;
+  const assign = agent?.modelAssignment || null;
+  let runNote;
+  if (!assign) {
+    runNote = agent?.modelAssignment
+      ? '⚠️ This assignment is a draft — approve it in Agent assignments before running.'
+      : '⚠️ This agent has no assignment yet. Prepare one in Agent assignments (review + approve). Nothing is assigned automatically.';
+  } else if (!assign.approved) {
+    runNote = '⚠️ This assignment is a draft — approve it in Agent assignments before running.';
+  } else {
+    runNote = (
+      <>
+        Will use <b>{assign.primary ? assign.primary.modelId : '—'}</b>{assign.backup ? <> then backup <b>{assign.backup.modelId}</b></> : ' (no backup)'}.
+        {' '}Budget: {aState?.budget ? `${fmtTokens(aState.used)} / ${fmtTokens(aState.budget)} tokens this cycle` : 'no limit'}.{' '}
+        {simulated
+          ? 'Simulated run: mock tokens are never charged to the budget.'
+          : (configured
+            ? 'Real run through the Model Gateway — one call at a time; a 429 is shown with its retry time, not retried.'
+            : `⚠️ ${providerLabel} is not connected, so a real run will fail with a configuration error. Tick “Simulated” to try the flow.`)}
+      </>
+    );
+  }
+
+  async function run() {
+    if (running || !agent || !task.trim()) return;
+    setMsg(''); setResult(null); setRunning(true);
+    try {
+      const r = await onRunTask({ agentId, task: task.trim(), simulated, failPrimary, callTool });
+      setResult(r);
+      if (r.status === 'rate_limited') {
+        setMsg(`The provider rate-limited this call${r.retryAfter ? ` (retry after ~${Math.round(r.retryAfter)}s)` : ''}: ${r.error || 'try again later'}. Nothing was retried automatically — free-model quotas reset on the provider’s schedule.`);
+      } else if (!r.simulated && r.status !== 'done') {
+        setMsg(`Run ended with “${(RT_STATUS[r.status] || [r.status])[0]}”: ${r.error || 'see details below.'}`);
+      }
+    } catch (e) {
+      setMsg('Run failed unexpectedly: ' + (e?.message || String(e)));
+    }
+    setRunning(false);
+  }
+
+  async function selfTest() {
+    if (testing) return;
+    setTesting(true); setTests(null);
+    await sleep(30);
+    try { setTests(await runRuntimeSelfTests()); }
+    catch (e) { setMsg('Self-tests could not run: ' + (e?.message || String(e))); }
+    setTesting(false);
+  }
+
+  function suggest() {
+    try {
+      const drafts = draftAssignmentsFromRuns(town);
+      if (!drafts.length) {
+        setSugMsg('No suggestions right now: this needs completed REAL benchmark runs in Test history, and at least one agent with no assignment yet (existing drafts and approvals are never overwritten).');
+        return;
+      }
+      onApplyDrafts(drafts);
+      setSugMsg(`Saved ${drafts.length} unapproved draft${drafts.length === 1 ? '' : 's'} — open “Agent assignments” to review and press Approve ✓. Nothing is active until you approve it.`);
+    } catch (e) { setSugMsg('Could not build suggestions: ' + (e?.message || String(e))); }
+  }
+
+  return (
+    <div className="tool-pane" data-agent-runtime>
+      <div className="mc-actions-row" style={{ flexWrap: 'wrap' }}>
+        <span className="muted small">Phase 2 agent runtime: only <b>approved</b> assignments run. Each run tries the <b>primary</b> model, then the <b>backup</b> once if it fails — no retry loops; rate limits are surfaced with the provider’s message and retry time. Budgets count <b>real tokens</b> per agent per cycle; simulated runs are badged <span className="mc-badge sim">SIMULATED</span> and never spend budget. Approved {approved.length}/{agents.length} · drafts awaiting approval {pendingDrafts} · not reviewed {noAssignment}.</span>
+        <button className="btn ghost small" onClick={() => onResetBudget(null)} data-rt-reset-all>↺ Reset all budget cycles</button>
+      </div>
+
+      <div className="mc-detail-grid" data-usage-totals>
+        <div><span className="stat-label">Real runs · calls</span><b>{real.runs || 0}</b> runs · {real.calls || 0} calls ({real.okCalls || 0} ok, {real.failedCalls || 0} failed)</div>
+        <div><span className="stat-label">Real tokens</span><b>{fmtTokens(real.totalTokens || 0)}</b> <span className="muted small">({fmtTokens(real.promptTokens || 0)} in / {fmtTokens(real.completionTokens || 0)} out)</span></div>
+        <div><span className="stat-label">Real cost</span><b>{fmtUsd(real.costUsd || 0)}</b> <span className="muted small">{real.costUnknownCalls ? `+ ${real.costUnknownCalls} call(s) where the provider gave no cost` : 'as reported by the provider'}</span></div>
+        <div><span className="stat-label">Simulated runs (mock)</span><span className="mc-badge sim">SIMULATED</span> <b>{mock.runs || 0}</b> runs · {fmtTokens(mock.totalTokens || 0)} mock tokens <span className="muted small">— never counted in real totals or budgets</span></div>
+      </div>
+
+      <div className="mc-assign" style={{ marginTop: 10 }}>
+        <div className="mc-assign-head"><span className="mc-assign-name">▶ Run a task as one agent</span></div>
+        <div className="mc-assign-edit">
+          <div className="tool-try-grid">
+            <label>Agent
+              <select value={agentId} onChange={(e) => { setAgentId(e.target.value); setResult(null); setMsg(''); }} data-rt-agent>
+                {agents.map((a) => <option key={a.id} value={a.id}>{a.emoji} {a.name} — {!a.modelAssignment ? 'no assignment' : a.modelAssignment.approved ? `approved: ${a.modelAssignment.primary?.modelId || a.modelAssignment.backup?.modelId}${a.modelAssignment.backup ? ` → ${a.modelAssignment.backup.modelId}` : ''}` : 'draft (not approved)'}</option>)}
+              </select>
+            </label>
+            <label>Task
+              <textarea rows={2} value={task} onChange={(e) => setTask(e.target.value)} placeholder="What should this agent do?" style={{ minHeight: 54 }} data-rt-task />
+            </label>
+          </div>
+          <div className="tool-try-actions" style={{ flexWrap: 'wrap' }}>
+            <label className="mc-check"><input type="checkbox" checked={simulated} onChange={(e) => setSimulated(e.target.checked)} data-rt-sim /> Simulated (mock response — no API call)</label>
+            {simulated && <label className="mc-check"><input type="checkbox" checked={failPrimary} onChange={(e) => setFailPrimary(e.target.checked)} /> Pretend the primary is down (demo fallback)</label>}
+            {simulated && <label className="mc-check"><input type="checkbox" checked={callTool} onChange={(e) => setCallTool(e.target.checked)} /> Ask to call the first offered tool</label>}
+          </div>
+          <p className="muted small">{runNote}</p>
+          <div className="tool-try-actions">
+            <button className="btn small gold" disabled={running || !agent || !task.trim()} onClick={run} data-rt-run>{running ? '⏳ Running…' : simulated ? '▶ Run simulated (mock)' : '▶ Run with real model'}</button>
+            {running && <span className="muted small">{simulated ? 'Mock responder — no network call.' : 'Waiting for the model… the request times out after 55s on the gateway.'}</span>}
+          </div>
+          {msg && <div className="mc-msg" role="alert">{msg} <button className="btn ghost small" onClick={() => setMsg('')}>Dismiss</button></div>}
+        </div>
+      </div>
+
+      {result && (
+        <div className="mc-assign" data-rt-result>
+          <div className="mc-assign-head">
+            <span className="mc-assign-name">Result for {result.agentName}</span>
+            {result.simulated
+              ? <span className="mc-badge sim">SIMULATED — mock responder, no model was called</span>
+              : <span className="mc-badge st-done">REAL — model response via {result.model?.provider || 'gateway'}</span>}
+            <span className={`mc-badge ${(RT_STATUS[result.status] || ['', ''])[1]}`}>{(RT_STATUS[result.status] || [result.status])[0]}</span>
+          </div>
+          <div className="muted small mc-assign-sum">
+            Model: {result.model ? <code>{result.model.provider} / {result.model.modelId}</code> : '—'} · Calls: {result.calls} ({result.okCalls} ok) · Tokens: {fmtTokens(result.usage?.totalTokens || 0)} · {fmtMs(result.ms)}
+          </div>
+          {result.attempts?.length > 0 && (
+            <div className="muted small">Attempts: {result.attempts.map((a, i) => <span key={i}>{i > 0 ? ' → ' : ''}<b>{a.role}</b> <code>{a.modelId}</code> {a.ok ? '✓' : `✕ ${a.code}${a.retryAfter ? ` (retry after ~${Math.round(a.retryAfter)}s)` : ''}`}</span>)}</div>
+          )}
+          {result.text && <div className="mc-raw">{result.text}</div>}
+          {result.toolCalls?.length > 0 && (
+            <ul className="muted small" style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+              {result.toolCalls.map((t, i) => <li key={i}>🛠️ <code>{t.toolId}</code> — {RT_TOOL_STATUS[t.status] || t.status}{t.error ? `: ${t.error}` : ''}{t.resultPreview ? <span> → {t.resultPreview}</span> : ''}</li>)}
+            </ul>
+          )}
+          {result.errors?.length > 0 && <div className="tool-err">{result.errors.map((e, i) => <span key={i}>[{e.code}] {e.message} </span>)}</div>}
+          <div className="muted small">{result.simulated ? 'Mock tokens are tracked separately and never charged to the agent’s budget.' : 'Recorded in the central usage tracker and the agent’s budget cycle. This was a real model response.'}</div>
+        </div>
+      )}
+
+      <h4 className="tool-title" style={{ marginTop: 12 }}>📈 Usage &amp; budgets per agent</h4>
+      <div className="mc-table-wrap">
+        <table className="mc-table mc-mini" data-usage-table>
+          <thead><tr><th>Agent</th><th>Assignment</th><th>Real · this cycle</th><th>Mock (simulated)</th><th>Lifetime real</th><th>Last run</th><th></th></tr></thead>
+          <tbody>
+            {agents.map((a) => {
+              const u = usage.agents?.[a.id];
+              const b = budgetState(a, usage);
+              const as = a.modelAssignment;
+              return (
+                <tr key={a.id}>
+                  <td>{a.emoji} <b>{a.name}</b><div className="muted small">{roleOf(a.roleId).name}</div></td>
+                  <td>
+                    {!as ? <span className="mc-badge as-none">not reviewed</span> : (
+                      <>
+                        {as.approved ? <span className="mc-badge as-approved">approved ✓</span> : <span className="mc-badge as-draft">draft — not approved</span>}
+                        <div className="muted small">{as.primary ? <code>{as.primary.modelId}</code> : '—'}{as.backup ? <> → <code>{as.backup.modelId}</code></> : ''}</div>
+                      </>
+                    )}
+                  </td>
+                  <td>{b.budget > 0 ? <>{fmtTokens(b.used)} / {fmtTokens(b.budget)} <span className="muted small">({b.pct}%)</span>{b.limited ? <div className="tool-err">Budget reached — real runs blocked</div> : null}</> : <>{fmtTokens(u?.cycle?.totalTokens || 0)} <span className="muted small">· no limit</span></>}</td>
+                  <td><span className="mc-badge sim">SIM</span> {fmtTokens(u?.mock?.totalTokens || 0)} <span className="muted small">· {u?.mock?.runs || 0} runs</span></td>
+                  <td>{fmtTokens(u?.lifetime?.totalTokens || 0)} <span className="muted small">· {u?.lifetime?.calls || 0} calls</span></td>
+                  <td>{u?.lastRunAt ? <>{fmtWhen(u.lastRunAt)}<div className="muted small">{u.lastSource === 'real' ? 'REAL' : 'SIMULATED'} · {u.lastStatus}</div></> : <span className="muted small">never</span>}</td>
+                  <td>{u?.cycle?.totalTokens > 0 && <button className="btn ghost small" onClick={() => onResetBudget(a.id)} title="Start a new budget cycle for this agent (lifetime totals are kept)">↺ Reset cycle</button>}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="mc-actions-row" style={{ marginTop: 10, flexWrap: 'wrap' }}>
+        <button className="btn small" disabled={testing} onClick={selfTest} data-rt-selftest>{testing ? '⏳ Running…' : '🧪 Run mock self-tests (assignment, fallback, budget, tools)'}</button>
+        <button className="btn ghost small" onClick={suggest} data-rt-suggest>✨ Suggest drafts from real test results</button>
+        <span className="muted small">Self-tests use fake model responders <span className="mc-badge sim">SIMULATED</span> — no API calls, and saved data is never touched. Suggestions are unapproved drafts only.</span>
+      </div>
+      {sugMsg && <div className="mc-msg" role="status">{sugMsg}</div>}
+      {tests && (
+        <div className="mc-assign" data-rt-tests>
+          <div className="mc-assign-head">
+            <span className="mc-assign-name">Mock self-tests</span>
+            <span className="mc-badge sim">SIMULATED — mock responders, no real model</span>
+            <span className={`mc-badge ${tests.passed === tests.total ? 'st-done' : 'st-error'}`}>{tests.passed}/{tests.total} passed</span>
+          </div>
+          <table className="mc-table mc-mini">
+            <thead><tr><th>Case</th><th>Result</th><th>What happened</th></tr></thead>
+            <tbody>
+              {tests.cases.map((c) => (
+                <tr key={c.id}>
+                  <td><code>{c.id}</code></td>
+                  <td><span className={`mc-badge ${c.ok ? 'st-done' : 'st-error'}`}>{c.ok ? '✓ PASS' : '✗ FAIL'}</span></td>
+                  <td><div>{c.label}</div><div className="muted small mc-raw">{c.detail}</div></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <h4 className="tool-title" style={{ marginTop: 12 }}>🧾 Recent agent runs (central usage log)</h4>
+      {!log.length ? <p className="muted small">No agent runs recorded yet. Run a task above (or the mock self-tests, which never write to the log) to see entries here.</p> : (
+        <div className="mc-table-wrap">
+          <table className="mc-table mc-mini" data-usage-log>
+            <thead><tr><th>When</th><th>Agent</th><th>Source</th><th>Status</th><th>Model</th><th>Calls</th><th>Tokens</th><th>Tools</th><th>Error</th></tr></thead>
+            <tbody>
+              {log.slice(0, 14).map((e) => (
+                <tr key={e.id}>
+                  <td>{fmtWhen(e.at)}</td>
+                  <td>{e.agentName}</td>
+                  <td>{e.source === 'real' ? <span className="mc-badge st-done">REAL</span> : <span className="mc-badge sim">SIMULATED</span>}</td>
+                  <td><span className={`mc-badge ${(RT_STATUS[e.status] || ['', ''])[1]}`}>{(RT_STATUS[e.status] || [e.status])[0]}</span></td>
+                  <td>{e.modelId ? <code>{e.modelId}</code> : '—'}</td>
+                  <td>{e.calls}{e.calls ? ` (${e.okCalls} ok)` : ''}</td>
+                  <td>{fmtTokens(e.totalTokens)}</td>
+                  <td>{e.tools?.length ? e.tools.map((t) => `${t.toolId}:${t.status}`).join(', ') : '—'}</td>
+                  <td>{e.error ? <span className="tool-err">{String(e.error).slice(0, 140)}</span> : '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── main modal ──────────────────────────────────────────────────────────────
-export function ModelCentreModal({ town, onClose, onAddRun, onClearRuns, onSetAssignment }) {
+export function ModelCentreModal({ town, onClose, onAddRun, onClearRuns, onSetAssignment, onRunTask, onResetBudget, onApplyDrafts }) {
   const [tab, setTab] = useState('dashboard');
   const [providerId] = useState('openrouter');
   const [providers, setProviders] = useState(null);
@@ -298,6 +545,7 @@ export function ModelCentreModal({ town, onClose, onAddRun, onClearRuns, onSetAs
     { id: 'compare', label: `⚖️ Compare${compareList.length ? ` (${compareList.length})` : ''}` },
     { id: 'history', label: `🕘 Test history (${runs.length})` },
     { id: 'assign', label: `🎯 Agent assignments (${approvedCount}/${agents.length})` },
+    { id: 'runtime', label: `⚙️ Agent runs · usage${town?.modelUsage?.log?.length ? ` (${town.modelUsage.log.length})` : ''}` },
   ];
 
   return (
@@ -502,6 +750,11 @@ export function ModelCentreModal({ town, onClose, onAddRun, onClearRuns, onSetAs
               </ul>
             )}
           </div>
+        )}
+
+        {tab === 'runtime' && (
+          <AgentRuntimePane town={town} configured={configured} providerLabel={openrouter?.label || providerId}
+            onRunTask={onRunTask} onResetBudget={onResetBudget} onApplyDrafts={onApplyDrafts} />
         )}
 
         {tab === 'assign' && (
