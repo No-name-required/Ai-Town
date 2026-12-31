@@ -1,0 +1,6 @@
+# Netlify configuration for AI Village.
+# The playable site is prebuilt into docs/ (index.html + loader.js + bundle-*.b64),
+# so Netlify serves that folder as-is — no build command, no npm install.
+[build]
+  command = ""
+  publish = "docs"
