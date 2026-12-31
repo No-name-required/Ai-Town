@@ -5,18 +5,23 @@
 //
 // Runtimes:
 //   browser-js     runs right here in the page (built-in tools and custom JS)
-//   runner-python  Python tools — needs the tool runner service (Phase 3)
-//   runner-http    external APIs called by the runner, keys kept server-side
-//   mcp            MCP server tools, wrapped by the runner's MCP client
-// Only browser-js tools can execute on the static village site today; the
-// others are listed in the library as "runner needed" and refuse to run.
+//   runner-http    allowlisted URLs fetched server-side by the Worker's tool
+//                  runner (Phase 3A) — no key ever reaches the browser
+//   mcp            MCP server tools called by the Worker's tool runner (Phase 3A)
+//   runner-python  Python / FFmpeg tools — need the separate runner host (Phase 3B)
+// Runner tools are listed in the library only when the Worker offers them via
+// GET /api/tools; anything without a run handler refuses to run (runner_offline).
 
 export const RUNTIMES = {
   'browser-js': { label: 'Browser JS', icon: '🟢', note: 'Runs in this page — no key, no server. Works on the published site.' },
-  'runner-python': { label: 'Runner · Python', icon: '🐍', note: 'Needs the tool runner service (Phase 3) — cannot run in the browser.' },
-  'runner-http': { label: 'Runner · HTTP', icon: '🌐', note: 'External API via the tool runner service (Phase 3), keys kept server-side.' },
-  'mcp': { label: 'MCP', icon: '🔌', note: 'An MCP server tool, wrapped by the runner’s MCP client (Phase 3).' },
+  'runner-http': { label: 'Runner · HTTP', icon: '🌐', note: 'Runs server-side in the village Worker’s tool runner — only allowlisted hosts (RUNNER_HTTP_ALLOW), no key reaches the browser. Available after configuration.' },
+  'mcp': { label: 'MCP', icon: '🔌', note: 'An MCP server tool called server-side by the village Worker’s tool runner. Available after the server is configured in RUNNER_MCP_SERVERS.' },
+  'runner-python': { label: 'Python · runner needed', icon: '🐍', note: 'Not yet available — Python and FFmpeg tools need the separate runner host (Phase 3B), which is not connected yet.' },
 };
+
+// Runtimes the Worker's tool runner can execute today (Phase 3A).
+export const RUNNER_RUNTIMES = ['runner-http', 'mcp'];
+const MAX_RUNNER_TOOLS = 80;
 
 export const MODES = {
   default: 'Use tool default',
@@ -334,11 +339,102 @@ export function builtinToolDefs() {
   return BUILTIN_TOOLS.map(({ run, ...def }) => ({ ...def, builtin: true }));
 }
 
-// Effective list of tools for a town (built-ins + custom, with overrides applied).
+// ── runner tools offered by the Worker (Phase 3A) ───────────────────────────
+// Manifest-only data from GET /api/tools. Only runner-http and mcp runtimes are
+// accepted; Python/FFmpeg tools are never accepted from the server yet.
+export function normRunnerTools(list) {
+  if (!Array.isArray(list)) return [];
+  const out = []; const seen = new Set();
+  for (const d of list.slice(0, MAX_RUNNER_TOOLS)) {
+    if (!d || typeof d !== 'object') continue;
+    const id = String(d.id || '').trim();
+    if (!TOOL_ID_RE.test(id) || seen.has(id)) continue;
+    const runtime = RUNNER_RUNTIMES.includes(d.runtime) ? d.runtime : null;
+    if (!runtime) continue;
+    let inputSchema = d.inputSchema;
+    if (!inputSchema || typeof inputSchema !== 'object' || Array.isArray(inputSchema)) inputSchema = { type: 'object', properties: {} };
+    seen.add(id);
+    out.push({
+      id, name: String(d.name || id).slice(0, 60), icon: String(d.icon || '🔌').slice(0, 4),
+      category: String(d.category || 'Runner').slice(0, 30), description: String(d.description || '').slice(0, 400),
+      runtime, approval: normApproval(d.approval) || 'ask', inputSchema,
+      timeoutMs: Number.isFinite(d.timeoutMs) ? Math.max(1000, Math.min(60000, d.timeoutMs)) : 30000,
+      builtin: false, runner: true,
+    });
+  }
+  return out;
+}
+
+// A runner tool's handler POSTs { toolId, args } to the Worker's same-origin
+// tool runner. The Worker is the one that validates arguments again, checks
+// the allowlist, applies timeouts/limits and never returns a secret.
+function compileRunnerTool(toolId) {
+  return async function runRemoteTool(args) {
+    const base = (typeof location !== 'undefined' && location.href) || 'http://localhost/';
+    let res;
+    try {
+      res = await fetch(new URL('api/tools/run', base).href, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ toolId, args: args || {} }),
+      });
+    } catch (e) {
+      throw new Error(`Could not reach the tool runner (${e?.message || e}).`);
+    }
+    let data = null;
+    try { data = await res.json(); } catch {}
+    if (!res.ok || !data || data.ok !== true) {
+      const err = new Error(data?.message || `The tool runner returned ${res.status}.`);
+      err.code = data?.error || 'runner_error';
+      throw err;
+    }
+    return data.result;
+  };
+}
+
+// Store the runner catalog fetched from the Worker. Kept in memory only:
+// loadState() clears it so every page load asks the Worker for a fresh catalog.
+export function setRunnerTools(town, list, info = null) {
+  const reg = normRegistry(town?.toolRegistry);
+  const connected = info !== null && info !== undefined;
+  return {
+    ...town,
+    toolRegistry: {
+      ...reg,
+      runner: normRunnerTools(list),
+      runnerInfo: {
+        connected,
+        httpAllowConfigured: !!(info && info.httpAllowConfigured),
+        httpHosts: Math.max(0, Math.min(50, Number(info?.httpHosts) || 0)),
+        mcpServers: Math.max(0, Math.min(8, Number(info?.mcpServers) || 0)),
+        at: Date.now(),
+      },
+    },
+  };
+}
+
+// Effective list of tools for a town (built-ins + custom + Worker runner tools,
+// with overrides applied).
 export function listTools(town) {
   const reg = town?.toolRegistry || {};
   const overrides = reg.overrides || {};
-  const all = [...BUILTIN_TOOLS.map((t) => ({ ...t, builtin: true })), ...(reg.custom || []).map((d) => { const n = sanitizeCustomTool(d); const base = BUILTIN_TOOLS.find((b) => b.id === n?.id); return n && !base ? { ...n, run: compileCustomTool(n) } : null; }).filter(Boolean)];
+  const all = [
+    ...BUILTIN_TOOLS.map((t) => ({ ...t, builtin: true })),
+    // Only browser-JS custom tools get a handler. Custom manifests for other
+    // runtimes (runner-http / mcp / runner-python) stay handler-less, so the
+    // gate refuses them as runner_offline — they never run as page JS.
+    ...(reg.custom || []).map((d) => {
+      const n = sanitizeCustomTool(d);
+      const base = BUILTIN_TOOLS.find((b) => b.id === n?.id);
+      if (!n || base) return null;
+      return n.runtime === 'browser-js' ? { ...n, run: compileCustomTool(n) } : n;
+    }).filter(Boolean),
+  ];
+  const taken = new Set(all.map((t) => t.id));
+  for (const rt of normRunnerTools(reg.runner)) {
+    if (taken.has(rt.id)) continue; // built-in / custom tools keep their ids; runner ids are namespaced anyway
+    taken.add(rt.id);
+    all.push({ ...rt, run: compileRunnerTool(rt.id) });
+  }
   return all.map((t) => {
     const ov = overrides[t.id] || {};
     return { ...t, enabled: ov.enabled !== false, approval: normApproval(ov.approval) || t.approval || 'auto' };
@@ -370,7 +466,16 @@ export function checkToolCall(town, { agentId, toolId, args, approved = false })
   if (!tool) return deny('unknown_tool', `Unknown tool "${toolId}".`);
   if (!agent) return deny('unknown_agent', 'Pick an agent to make the call.');
   if (tool.enabled === false) return deny('tool_disabled', `"${tool.name}" is disabled in the Tool Library.`);
-  if (tool.runtime !== 'browser-js') return deny('runner_offline', `"${tool.name}" needs the tool runner service (${RUNTIMES[tool.runtime]?.label || tool.runtime}), which arrives in Phase 3 — it cannot run in the browser.`);
+  // Runner tools (HTTP, MCP) only pass the gate when the Worker's tool runner
+  // currently offers them (they then carry a handler that calls /api/tools/run).
+  // Python/FFmpeg manifests and anything else without a handler stay offline.
+  if (tool.runtime !== 'browser-js' && typeof tool.run !== 'function') {
+    const label = RUNTIMES[tool.runtime]?.label || tool.runtime;
+    const reason = tool.runtime === 'runner-python'
+      ? `"${tool.name}" needs the separate Python/FFmpeg runner host, which is not connected yet.`
+      : `"${tool.name}" (${label}) is not being offered by the tool runner right now${tool.runner ? '' : ' — configure it on the Worker or reload'} — it cannot run in the browser.`;
+    return deny('runner_offline', reason);
+  }
   const grant = agent.tools && Object.prototype.hasOwnProperty.call(agent.tools, tool.id) ? agent.tools[tool.id] : null;
   if (!grant || grant.enabled !== true) return deny('not_assigned', `Permission denied: ${agent.name} has not been assigned "${tool.name}".`);
   const mode = grant.mode && grant.mode !== 'default' ? grant.mode : tool.approval;
@@ -430,9 +535,23 @@ export function makeLogEntry({ agentId, agentName, toolId, toolName, runtime, ar
 }
 
 // ── state transitions (pure: old town in → new town out) ────────────────────
+function normRunnerInfo(ri) {
+  if (!ri || typeof ri !== 'object') return null;
+  return {
+    connected: ri.connected === true,
+    httpAllowConfigured: ri.httpAllowConfigured === true,
+    httpHosts: Math.max(0, Math.min(50, Number(ri.httpHosts) || 0)),
+    mcpServers: Math.max(0, Math.min(8, Number(ri.mcpServers) || 0)),
+    at: Number(ri.at) || 0,
+  };
+}
+
 function normRegistry(r) {
   const out = { overrides: {}, custom: [] };
+  let runner = []; let runnerInfo = null;
   if (r && typeof r === 'object') {
+    runner = normRunnerTools(r.runner);
+    runnerInfo = normRunnerInfo(r.runnerInfo);
     if (r.overrides && typeof r.overrides === 'object') {
       for (const [id, v] of Object.entries(r.overrides)) {
         if (!v || typeof v !== 'object' || !TOOL_ID_RE.test(id)) continue;
@@ -449,7 +568,7 @@ function normRegistry(r) {
       if (n && !seen.has(n.id)) { seen.add(n.id); out.custom.push(n); }
     }
   }
-  return out;
+  return { ...out, runner, runnerInfo };
 }
 
 export function normToolRegistry(r) { return normRegistry(r); }
