@@ -186,4 +186,33 @@ function layout(agents, areas) {
   return agents;
 }
 
-export { LS_KEY, rand, pick, roleOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout };
+// Add a newly created villager to the town. Their `areaId` picks where they
+// live: an existing area id (moved into that area, whatever its size), 'new'
+// (start a brand-new lane), or empty/'auto' (join the smallest area under 3
+// houses, otherwise start a new lane). Pure — returns a new town object.
+function placeNewAgent(t, agent) {
+  const areas = (t.areas || []).map(ar => ({ ...ar, memberIds: [...(ar.memberIds || [])] }));
+  const newArea = () => ({
+    id: `area-${Date.now()}`, name: 'New Lane', task: `${roleOf(agent.roleId).name} work`,
+    memberIds: [], leaderId: agent.id, note: '', reports: [], lastReportAt: null,
+  });
+  const want = agent.areaId;
+  let target = null;
+  if (want === 'new') { target = newArea(); areas.push(target); }
+  else if (want && want !== 'auto') target = areas.find(ar => ar.id === want) || null;
+  if (!target) {
+    target = areas.filter(ar => ar.memberIds.length < 3).sort((x, y) => x.memberIds.length - y.memberIds.length)[0];
+    if (!target) { target = newArea(); areas.push(target); }
+  }
+  target.memberIds.push(agent.id);
+  if (!target.leaderId || !target.memberIds.includes(target.leaderId)) target.leaderId = target.memberIds[0];
+  const withAgent = [...t.agents, { ...agent, areaId: target.id }];
+  const laid = layout(withAgent.map(a => ({ ...a })), areas);
+  const byId = new Map(laid.map(a => [a.id, a]));
+  const agents = withAgent.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y } : a; });
+  const text = `🏡 <b>${escapeHtmlLite(agent.name)}</b> moved into ${roleOf(agent.roleId).name} · ${escapeHtmlLite(target.name)}${agent.live ? ' — powered by a live AI model 🤖' : ' (simulated villager — connect a model anytime from their house)'}.`;
+  const feed = [{ id: Date.now() + Math.random(), t: `Day ${t.day} · ${t.hour}:00`, text, kind: 'live' }, ...(t.feed || [])];
+  return { ...t, agents, areas, feed: feed.slice(0, 60) };
+}
+
+export { LS_KEY, rand, pick, roleOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, placeNewAgent };
