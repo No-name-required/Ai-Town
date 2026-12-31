@@ -8,7 +8,8 @@
 //   runner-http    allowlisted URLs fetched server-side by the Worker's tool
 //                  runner (Phase 3A) — no key ever reaches the browser
 //   mcp            MCP server tools called by the Worker's tool runner (Phase 3A)
-//   runner-python  Python / FFmpeg tools — need the separate runner host (Phase 3B)
+//   runner-python  fixed Python script jobs on the separate runner host (Phase 3B)
+//   runner-ffmpeg  fixed FFmpeg probe/transcode jobs on the separate runner host
 // Runner tools are listed in the library only when the Worker offers them via
 // GET /api/tools; anything without a run handler refuses to run (runner_offline).
 
@@ -16,11 +17,13 @@ export const RUNTIMES = {
   'browser-js': { label: 'Browser JS', icon: '🟢', note: 'Runs in this page — no key, no server. Works on the published site.' },
   'runner-http': { label: 'Runner · HTTP', icon: '🌐', note: 'Runs server-side in the village Worker’s tool runner — only allowlisted hosts (RUNNER_HTTP_ALLOW), no key reaches the browser. Available after configuration.' },
   'mcp': { label: 'MCP', icon: '🔌', note: 'An MCP server tool called server-side by the village Worker’s tool runner. Available after the server is configured in RUNNER_MCP_SERVERS.' },
-  'runner-python': { label: 'Python · runner needed', icon: '🐍', note: 'Not yet available — Python and FFmpeg tools need the separate runner host (Phase 3B), which is not connected yet.' },
+  'runner-python': { label: 'Runner · Python', icon: '🐍', note: 'Runs one of a few fixed, reviewed Python scripts (json_stats, csv_summary, regex_extract) on the separate runner host. No arbitrary code. Available when the Worker is connected to a runner host (RUNNER_HOST_URL + RUNNER_HOST_SECRET).' },
+  'runner-ffmpeg': { label: 'Runner · FFmpeg', icon: '🎬', note: 'Inspects or transcodes media ids allowlisted on the separate runner host, using fixed presets only (no URLs, paths, filters or codecs from the agent). Available when the Worker is connected to a runner host with media sources.' },
 };
 
-// Runtimes the Worker's tool runner can execute today (Phase 3A).
-export const RUNNER_RUNTIMES = ['runner-http', 'mcp'];
+// Runtimes the Worker's tool runner can execute (Phase 3A + 3B): HTTP + MCP
+// directly, Python + FFmpeg through the separate runner host.
+export const RUNNER_RUNTIMES = ['runner-http', 'mcp', 'runner-python', 'runner-ffmpeg'];
 const MAX_RUNNER_TOOLS = 80;
 
 export const MODES = {
@@ -339,9 +342,11 @@ export function builtinToolDefs() {
   return BUILTIN_TOOLS.map(({ run, ...def }) => ({ ...def, builtin: true }));
 }
 
-// ── runner tools offered by the Worker (Phase 3A) ───────────────────────────
-// Manifest-only data from GET /api/tools. Only runner-http and mcp runtimes are
-// accepted; Python/FFmpeg tools are never accepted from the server yet.
+// ── runner tools offered by the Worker (Phase 3A + 3B) ──────────────────────
+// Manifest-only data from GET /api/tools: runner-http, mcp, and (when the
+// Worker is connected to the separate runner host) runner-python / runner-ffmpeg.
+// Every one of them only gets a handler that POSTs to the Worker's same-origin
+// /api/tools/run; none runs in the page.
 export function normRunnerTools(list) {
   if (!Array.isArray(list)) return [];
   const out = []; const seen = new Set();
@@ -406,6 +411,9 @@ export function setRunnerTools(town, list, info = null) {
         httpAllowConfigured: !!(info && info.httpAllowConfigured),
         httpHosts: Math.max(0, Math.min(50, Number(info?.httpHosts) || 0)),
         mcpServers: Math.max(0, Math.min(8, Number(info?.mcpServers) || 0)),
+        runnerHostConfigured: !!(info && info.runnerHostConfigured),
+        runnerHostOnline: !!(info && info.runnerHostOnline),
+        runnerHostTools: Math.max(0, Math.min(20, Number(info?.runnerHostTools) || 0)),
         at: Date.now(),
       },
     },
@@ -466,13 +474,13 @@ export function checkToolCall(town, { agentId, toolId, args, approved = false })
   if (!tool) return deny('unknown_tool', `Unknown tool "${toolId}".`);
   if (!agent) return deny('unknown_agent', 'Pick an agent to make the call.');
   if (tool.enabled === false) return deny('tool_disabled', `"${tool.name}" is disabled in the Tool Library.`);
-  // Runner tools (HTTP, MCP) only pass the gate when the Worker's tool runner
-  // currently offers them (they then carry a handler that calls /api/tools/run).
-  // Python/FFmpeg manifests and anything else without a handler stay offline.
+  // Runner tools (HTTP, MCP, runner-host Python/FFmpeg) only pass the gate when
+  // the Worker's tool runner currently offers them (they then carry a handler
+  // that calls /api/tools/run). Anything else without a handler stays offline.
   if (tool.runtime !== 'browser-js' && typeof tool.run !== 'function') {
     const label = RUNTIMES[tool.runtime]?.label || tool.runtime;
-    const reason = tool.runtime === 'runner-python'
-      ? `"${tool.name}" needs the separate Python/FFmpeg runner host, which is not connected yet.`
+    const reason = (tool.runtime === 'runner-python' || tool.runtime === 'runner-ffmpeg')
+      ? `"${tool.name}" needs the separate Python/FFmpeg runner host, which is not connected or not offering it right now.`
       : `"${tool.name}" (${label}) is not being offered by the tool runner right now${tool.runner ? '' : ' — configure it on the Worker or reload'} — it cannot run in the browser.`;
     return deny('runner_offline', reason);
   }
@@ -542,6 +550,9 @@ function normRunnerInfo(ri) {
     httpAllowConfigured: ri.httpAllowConfigured === true,
     httpHosts: Math.max(0, Math.min(50, Number(ri.httpHosts) || 0)),
     mcpServers: Math.max(0, Math.min(8, Number(ri.mcpServers) || 0)),
+    runnerHostConfigured: ri.runnerHostConfigured === true,
+    runnerHostOnline: ri.runnerHostOnline === true,
+    runnerHostTools: Math.max(0, Math.min(20, Number(ri.runnerHostTools) || 0)),
     at: Number(ri.at) || 0,
   };
 }
