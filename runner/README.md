@@ -1,12 +1,13 @@
 # Pixelton runner host (Phase 3B)
 
-Separate, authenticated service that runs the fixed Python (M1) and — in M2 — FFmpeg jobs for
+Separate, authenticated service that runs the fixed Python (M1) and FFmpeg (M2) jobs for
 Pixelton. The village Worker is the only client: the browser never talks to this host and never
 sees its URL or secret. See [`../PHASE3B_SCOPE.md`](../PHASE3B_SCOPE.md) for the full design.
 
-**Status:** M0 (health, manifest, HMAC auth, replay/skew guard) and M1 (`py.script` with
-`json_stats`, `csv_summary`, `regex_extract`) are implemented and covered by
-`scripts/phase3b-runner-host-tests.mjs`. M2 (FFmpeg) and M3 (Worker client + UI) are not built yet.
+**Status:** M0 (health, manifest, HMAC auth, replay/skew guard), M1 (`py.script` with `json_stats`,
+`csv_summary`, `regex_extract`) and M2 (`ffmpeg.probe`, `ffmpeg.transcode` with `mp4-720p`,
+`mp3-128k`, `gif-480`) are implemented and covered by `scripts/phase3b-runner-host-tests.mjs`.
+M3 (Worker client + UI) and M4 (deploy + live verification) are next.
 
 ## Endpoints
 
@@ -38,6 +39,8 @@ Host-side helper: `runner/auth.mjs` (`signHeaders`, `verifyRequest`).
 | `RUNNER_HOST_RATE_MAX` | `120` | requests per minute per process |
 | `RUNNER_MAX_CONCURRENT` | `2` | simultaneous jobs; extra requests get `503 runner_busy` |
 | `RUNNER_PYTHON` | `python3` | Python 3 binary |
+| `RUNNER_MEDIA_ALLOW` | empty | FFmpeg inputs: `id=https://…,id2=https://…` (see below). Empty → FFmpeg tools are not listed in the manifest |
+| `RUNNER_FFMPEG` / `RUNNER_FFPROBE` | `ffmpeg` / `ffprobe` | binaries |
 
 ## Registered jobs (M1)
 
@@ -55,16 +58,57 @@ shell, applied `rlimit`s (256 MB address space, 18 s CPU, 8 MB file, 64 fds, no 
 a 20 s wall clock and 256 KB stdout cap. Unknown scripts/arguments are rejected on the host, and
 the Worker validates the outer schema too.
 
-Errors: `{ok:false, error, message}` with `invalid_args` 400, `unauthorized` 401, `not_found` 404,
-`too_large` 413 (request >16 KB or job output >256 KB), `runner_timeout` 504, `rate_limited` 429,
-`runner_busy` 503, `runner_job_error` 502.
+## Registered jobs (M2 — FFmpeg)
+
+Media sources are configured on the **host**, never sent by the agent. `RUNNER_MEDIA_ALLOW` is a
+comma- or newline-separated list of `id=url` entries:
+
+```sh
+export RUNNER_MEDIA_ALLOW="clip=https://media.example.org/clip.mp4,tone=https://media.example.org/tone.mp3"
+```
+
+- `id`: 1–32 chars, lowercase letters/digits/`_`/`-`; this is the only thing agents see.
+- `url`: `https://` only (plain `http://` is accepted only for loopback hosts, for local tests),
+  no embedded credentials, no commas, ≤2000 chars.
+- Invalid entries are skipped and logged only as a count at startup — URLs are never logged or
+  returned in any API response. The manifest lists only the valid ids.
+
+| Tool | Args | Result |
+| --- | --- | --- |
+| `ffmpeg.probe` | `{ "media": "<id>" }` | `media`, `format {formatName, durationSec, sizeBytes, bitRate}`, `streams` (max 20: codec type/name, width/height, frame rate, duration, bit rate, sample rate, channels, layout), `streamCount`, `truncated`. Built field by field, so ffprobe's `filename` and free-form tags never leave the host. |
+| `ffmpeg.transcode` | `{ "media": "<id>", "preset": "mp4-720p" \| "mp3-128k" \| "gif-480" }` | `media`, `preset`, `mime`, `bytes`, `base64` (the output file), `ms` |
+
+Presets (fixed ffmpeg argv, nothing from the caller):
+
+| Preset | Output | Limit |
+| --- | --- | --- |
+| `mp4-720p` | H.264 (CRF 28, veryfast) + AAC 96k, scaled to fit 1280×720 with even dimensions, `faststart` | first 15 s |
+| `mp3-128k` | MP3 128 kbps, no video | first 15 s |
+| `gif-480` | animated GIF, 8 fps, 480 px wide, 64-colour palette, no audio | first 6 s |
+
+Transcode output is capped at **160 KB binary** (≈213 KB as base64, so the JSON response stays
+under 256 KB); larger outputs fail with `413 too_large` and a message suggesting a smaller source.
+FFmpeg/ffprobe run through the same no-shell `runProcess` helper with a fresh scratch working
+directory, 20 s wall clock and minimal env. Inputs use `-protocol_whitelist http,https,tcp,tls`
+(no `file:`, `concat:`, `subfile:` etc. — a local path can never be read) and `-max_redirects 0`
+(HTTP redirects are refused, not followed). Only the manifest ids and fixed presets are accepted;
+unknown media ids, presets, URL strings and extra arguments → `400 invalid_args`.
+
+Runtime names in results and manifests: `runner-python` for `py.script`, `runner-ffmpeg` for the
+FFmpeg jobs.
+
+Errors: `{ok:false, error, message}` with `invalid_args` 400, `unauthorized` 401, `not_found` 404
+(unknown job id), `too_large` 413 (request >16 KB or transcode output >160 KB), `runner_timeout`
+504, `rate_limited` 429, `runner_busy` 503, `runner_job_error` 502 (job failed: unreadable media,
+refused redirect, encoder error). Messages never include the media URL, host paths or stderr.
 
 ## Run locally
 
 ```sh
 export RUNNER_HOST_SECRET="$(openssl rand -hex 32)"
+# optional: export RUNNER_MEDIA_ALLOW="clip=https://media.example.org/clip.mp4"
 node runner/server.mjs
-# → [runner] listening on http://127.0.0.1:8788 (pixelton-runner 0.2.0)
+# → [runner] listening on http://127.0.0.1:8788 (pixelton-runner 0.3.0); media sources allowlisted: 0
 ```
 
 Signed call (in another shell with the same `RUNNER_HOST_SECRET`):
@@ -82,13 +126,17 @@ console.log(res.status, await res.text());
 
 ```sh
 docker build -t pixelton-runner runner/
-docker run --rm -p 8080:8080 -e RUNNER_HOST_SECRET="$(openssl rand -hex 32)" pixelton-runner
+docker run --rm -p 8080:8080 \
+  -e RUNNER_HOST_SECRET="$(openssl rand -hex 32)" \
+  -e RUNNER_MEDIA_ALLOW="clip=https://media.example.org/clip.mp4" \
+  pixelton-runner
 ```
 
-The image is `node:22-bookworm-slim` + `python3`, runs as the unprivileged `node` user, and has a
-`/v1/health` HEALTHCHECK. Deploy it on any container host (Fly.io Machines, Render, Railway, or
-Cloudflare Containers), terminate TLS there, then set `RUNNER_HOST_URL` and `RUNNER_HOST_SECRET`
-as Cloudflare Worker secrets (M3 connects the Worker to it).
+The image is `node:22-bookworm-slim` + `python3` + `ffmpeg` (with `ffprobe`), runs as the
+unprivileged `node` user, and has a `/v1/health` HEALTHCHECK. Deploy it on any container host
+(Fly.io Machines, Render, Railway, or Cloudflare Containers), terminate TLS there, then set
+`RUNNER_HOST_URL` and `RUNNER_HOST_SECRET` as Cloudflare Worker secrets (M3 connects the Worker
+to it).
 
 ## Tests
 
@@ -97,4 +145,6 @@ node scripts/phase3b-runner-host-tests.mjs
 ```
 
 Labels used in the output: `[UNIT]` pure functions, `[REAL LOCAL]` an actual runner host process,
-actual Python child processes and real HTTP on 127.0.0.1. Nothing in the suite touches the internet.
+actual Python and FFmpeg child processes, a throwaway local media HTTP server and real HTTP on
+127.0.0.1. Nothing in the suite touches the internet. FFmpeg tests generate their own 2 s MP4 and
+3 s MP3 with `lavfi` sources, so `ffmpeg`/`ffprobe` must be installed.
