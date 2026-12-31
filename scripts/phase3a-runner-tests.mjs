@@ -1,0 +1,410 @@
+// ── Phase 3A tests: Worker Tool Runner (HTTP + catalogued MCP) ───────────────
+// Run: node scripts/phase3a-runner-tests.mjs
+//
+// Every test is labelled:
+//   MOCK  — uses a fake fetch / local data; no network, no real model, no real
+//           MCP server and no credentials.
+//   REAL  — makes one real outbound HTTP request to a harmless public endpoint
+//           (httpbin.org) through the runner; no model is called.
+// The suite never touches saved village data (all towns are built in memory).
+
+import * as runner from '../src/runner.js';
+import worker from '../src/worker.js';
+import * as tools from '../src/tools.js';
+import * as store from '../src/store.js';
+import { makeAgents, FULL_ROLE_COUNTS, buildAreas } from '../src/data.js';
+import { normModelAssignment } from '../src/bench.js';
+import { runAgentTask, applyRuntimeChanges, makeMockAgentCallChat, runRuntimeSelfTests } from '../src/agent-runtime.js';
+
+const {
+  readHttpAllow, hostAllowed, isPrivateHost, checkHttpUrl, validateRunnerArgs,
+  runHttpFetch, runRunnerTool, listRunnerTools, readMcpServers, parseMcpBody,
+  mcpToolId, checkRunnerRateLimit, resetRunnerRateLimit, resetRunnerCache, RunnerError, HTTP_FETCH_ID,
+} = runner;
+
+const results = [];
+let currentGroup = '';
+function group(name) { currentGroup = name; console.log(`\n── ${name} ──`); }
+function check(name, ok, detail = '', kind = 'MOCK') {
+  results.push({ group: currentGroup, name, ok: !!ok, kind });
+  console.log(`${ok ? 'PASS' : 'FAIL'} [${kind}] ${name}${detail ? ` — ${String(detail).slice(0, 220)}` : ''}`);
+  return !!ok;
+}
+async function expectError(fn, code, status) {
+  try { const v = await fn(); return { ok: false, detail: `did not throw (returned ${JSON.stringify(v)?.slice(0, 80)})` }; }
+  catch (e) {
+    const ok = e && e.code === code && (status === undefined || e.status === status);
+    return { ok, detail: `${e?.name || 'Error'} ${e?.code}/${e?.status}: ${String(e?.message || e).slice(0, 110)}` };
+  }
+}
+const jsonRes = (obj, status = 200, headers = {}) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json', ...headers } });
+const realFetch = globalThis.fetch;
+
+// ── 1. allowlist + URL guard ────────────────────────────────────────────────
+group('1. HTTP destination guards');
+{
+  const allow = readHttpAllow({ RUNNER_HTTP_ALLOW: 'api.example.com, *.example.org, http://Foo.COM/x, bad host!, *.example.org' });
+  check('allowlist parses hosts, wildcards and ignores junk', JSON.stringify(allow) === JSON.stringify(['api.example.com', '*.example.org', 'foo.com']), allow.join(' | '));
+  check('host match: exact + wildcard subdomain, not apex or lookalike', hostAllowed('api.example.com', allow) && hostAllowed('a.b.example.org', allow) && !hostAllowed('example.org', allow) && !hostAllowed('badexample.org', allow), 'api.example.com ✓, a.b.example.org ✓, example.org ✗, badexample.org ✗');
+  const priv = ['localhost', 'app.localhost', 'intranet', 'printer.local', 'db.internal', '127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '[::1]', '[fd00::1]', '[fe80::1]', '[::ffff:127.0.0.1]'];
+  const bad = priv.filter((h) => !isPrivateHost(h));
+  check('private/internal/loopback/metadata hosts are blocked', bad.length === 0, bad.length ? `missed: ${bad.join(', ')}` : `${priv.length} host forms blocked`);
+  const pub = ['example.com', 'api.example.com', 'sub.example.org', '93.184.216.34'];
+  check('public hosts are not flagged private', pub.every((h) => !isPrivateHost(h)), pub.join(', '));
+  const urlTests = [
+    ['http://api.example.com/x', 'Only https'],
+    ['https://user:pass@api.example.com/x', 'credentials'],
+    ['https://127.0.0.1/x', 'private'],
+    ['https://api.example.com.evil.test/x', 'not on the runner'],
+    ['https://evil.test/x', 'not on the runner'],
+    ['not a url', 'not a valid URL'],
+  ];
+  let ok = true; const misses = [];
+  for (const [u, frag] of urlTests) { const r = checkHttpUrl(u, ['api.example.com', '127.0.0.1']); if (!r.error || !r.error.includes(frag)) { ok = false; misses.push(`${u} → ${r.error || 'ALLOWED'}`); } }
+  check('URL guard rejects http, credentials, private, lookalike and junk URLs', ok, misses.join(' ; ') || `${urlTests.length} rejected as expected`);
+  const good = checkHttpUrl('https://api.example.com/v1/data?q=1', allow);
+  check('URL guard accepts an allowlisted https URL', !!good.url && good.url.hostname === 'api.example.com', good.url?.href || good.error);
+  // URL parser normalises numeric/hex IPv4 forms before our check
+  const num = checkHttpUrl('https://2130706433/', ['2130706433']);
+  check('numeric IPv4 trick (https://2130706433/) is blocked as private', !!num.error, num.error || 'ALLOWED');
+}
+
+// ── 2. argument validation (server side) ────────────────────────────────────
+group('2. Server-side argument validation');
+{
+  const schema = { type: 'object', properties: { url: { type: 'string' }, method: { type: 'string', enum: ['GET', 'POST'] }, body: { type: 'string' } }, required: ['url'] };
+  check('missing required field rejected', validateRunnerArgs(schema, {}).length === 1, validateRunnerArgs(schema, {}).join('; '));
+  check('wrong type rejected', validateRunnerArgs(schema, { url: 42 }).length === 1, validateRunnerArgs(schema, { url: 42 }).join('; '));
+  check('enum violation rejected', validateRunnerArgs(schema, { url: 'https://a.test', method: 'DELETE' }).length === 1, validateRunnerArgs(schema, { url: 'https://a.test', method: 'DELETE' }).join('; '));
+  check('non-object args rejected', validateRunnerArgs(schema, ['x']).length === 1, validateRunnerArgs(schema, ['x']).join('; '));
+  check('valid args pass', validateRunnerArgs(schema, { url: 'https://a.test', method: 'GET' }).length === 0, 'no errors');
+}
+
+// ── 3. HTTP runner with a mock upstream ─────────────────────────────────────
+group('3. HTTP runner — success, redirects, limits (MOCK upstream)');
+const ENV_HTTP = { RUNNER_HTTP_ALLOW: 'api.example.com, example.com' };
+{
+  let seen = null;
+  const okFetch = async (url, init) => { seen = { url, init }; return jsonRes({ hello: 'world', n: 3 }); };
+  const out = await runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/data' }, okFetch);
+  check('allowlisted GET returns structured result', out.status === 200 && out.body?.hello === 'world' && out.body?.n === 3 && out.contentType === 'application/json', `status=${out.status} body=${JSON.stringify(out.body)}`);
+  check('request sent server-side with GET + no auth headers', seen.init.method === 'GET' && !Object.keys(seen.init.headers).some((h) => /authorization|key|token/i.test(h)), Object.keys(seen.init.headers).join(', '));
+
+  // redirects
+  let hopCount = 0;
+  const redirToEvil = async () => { hopCount += 1; return new Response(null, { status: 302, headers: { location: 'https://evil.test/steal' } }); };
+  let r = await expectError(() => runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/r' }, redirToEvil), 'redirect_not_allowed', 403);
+  check('redirect to a non-allowlisted host is blocked', r.ok && hopCount === 1, r.detail);
+  let hop2 = 0;
+  const redirToHttp = async () => { hop2 += 1; return new Response(null, { status: 301, headers: { location: 'http://api.example.com/r' } }); };
+  r = await expectError(() => runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/r' }, redirToHttp), 'redirect_not_allowed', 403);
+  check('redirect downgrade to http:// is blocked', r.ok && hop2 === 1, r.detail);
+  let loopN = 0;
+  const loopFetch = async (url) => { loopN += 1; return new Response(null, { status: 302, headers: { location: 'https://api.example.com/again' } }); };
+  r = await expectError(() => runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/again' }, loopFetch), 'too_many_redirects', 502);
+  check('redirect loops stop after 3 hops', r.ok && loopN === 4, `${r.detail} (hops=${loopN})`);
+  let hopN = 0;
+  const goodRedir = async (url) => { hopN += 1; if (hopN === 1) return new Response(null, { status: 302, headers: { location: '/v2/final' } }); return jsonRes({ final: true }); };
+  const followed = await runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/start' }, goodRedir);
+  check('redirect staying on an allowlisted host is followed', followed.status === 200 && followed.body?.final === true && followed.url === 'https://api.example.com/v2/final' && hopN === 2, `final url=${followed.url}`);
+
+  // request validation
+  r = await expectError(() => runHttpFetch(ENV_HTTP, {}, okFetch), 'invalid_args', 400);
+  check('missing url → invalid_args 400', r.ok, r.detail);
+  r = await expectError(() => runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/', method: 'POST', body: 'x'.repeat(8001) }, okFetch), 'invalid_args', 400);
+  check('oversized POST body → invalid_args 400', r.ok, r.detail);
+  r = await expectError(() => runHttpFetch({}, { url: 'https://api.example.com/' }, okFetch), 'runner_not_configured', 503);
+  check('runner without RUNNER_HTTP_ALLOW → runner_not_configured 503', r.ok, r.detail);
+  r = await expectError(() => runHttpFetch(ENV_HTTP, { url: 'https://evil.test/' }, okFetch), 'host_not_allowed', 403);
+  check('unapproved destination → host_not_allowed 403 (fetch never called)', r.ok, r.detail);
+  let privateCalls = 0;
+  const privFetch = async () => { privateCalls += 1; return jsonRes({}); };
+  r = await expectError(() => runHttpFetch({ RUNNER_HTTP_ALLOW: '127.0.0.1, localhost, 169.254.169.254' }, { url: 'https://169.254.169.254/latest/meta-data' }, privFetch), 'host_not_allowed', 403);
+  check('private destination blocked even when allowlisted', r.ok && privateCalls === 0, r.detail);
+
+  // timeout (short, injected for the test)
+  const neverFetch = (url, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => { const e = new Error('aborted'); e.name = 'AbortError'; reject(e); });
+  });
+  r = await expectError(() => runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/slow' }, neverFetch, { timeoutMs: 30 }), 'timeout', 504);
+  check('slow upstream → timeout 504', r.ok && /timed out/i.test(r.detail), r.detail);
+
+  // oversized response
+  const bigFetch = async () => new Response('A'.repeat(40000), { status: 200, headers: { 'content-type': 'text/plain' } });
+  const big = await runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/big' }, bigFetch);
+  check('oversized text response is clipped + flagged truncated', big.truncated === true && big.body.length <= 12100 && big.body.includes('(+'), `len=${big.body.length} truncated=${big.truncated}`);
+  // streamed body cap (200 KB) on a very large response
+  const huge = new Response('B'.repeat(400 * 1024), { status: 200, headers: { 'content-type': 'text/plain' } });
+  const hugeOut = await runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/huge' }, async () => huge);
+  check('response reader stops at the byte cap', hugeOut.truncated === true && hugeOut.body.length <= 12100, `len=${hugeOut.body.length}`);
+  const failFetch = async () => { throw new Error('connection refused'); };
+  r = await expectError(() => runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/x' }, failFetch), 'upstream_unreachable', 502);
+  check('network failure → structured upstream_unreachable 502', r.ok, r.detail);
+}
+
+// ── 4. REAL outbound HTTP test (harmless public endpoint, no model) ─────────
+group('4. HTTP runner — real outbound request');
+{
+  let out = null; let err = null;
+  try { out = await runRunnerTool({ RUNNER_HTTP_ALLOW: 'httpbin.org' }, HTTP_FETCH_ID, { url: 'https://httpbin.org/json' }); } catch (e) { err = e; }
+  check('REAL: runner fetches https://httpbin.org/json and parses JSON', !err && out?.result?.status === 200 && typeof out?.result?.body === 'object' && out?.result?.body?.slideshow !== undefined, err ? `${err.code}: ${err.message}` : `status=${out?.result?.status} keys=${Object.keys(out?.result?.body || {}).join(',')}`, 'REAL');
+}
+
+// ── 5. MCP runner with a mock MCP server ────────────────────────────────────
+group('5. MCP runner — catalog, auth, calls (MOCK MCP server)');
+const MCP_TOOLS = [
+  { name: 'get_weather', title: 'Get weather', description: 'Current weather for a city.', inputSchema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } },
+  { name: 'delete_everything', description: 'Not on this server\'s allowlist.', inputSchema: { type: 'object', properties: {} } },
+];
+function mcpMock({ tools: toolList = MCP_TOOLS, sse = false, isError = false, reject = null, silent = false } = {}) {
+  const seen = [];
+  const f = async (url, init) => {
+    if (reject) throw reject;
+    if (silent) return new Promise((_, rej) => init.signal.addEventListener('abort', () => { const e = new Error('aborted'); e.name = 'AbortError'; rej(e); }));
+    const body = JSON.parse(init.body);
+    seen.push({ url: String(url), headers: init.headers, body });
+    if (body.method === 'initialize') return jsonRes({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'mock-mcp', version: '1' } } }, 200, { 'mcp-session-id': 'sess-1' });
+    if (body.method === 'notifications/initialized') return new Response(null, { status: 202 });
+    if (body.method === 'tools/list') return jsonRes({ jsonrpc: '2.0', id: body.id, result: { tools: toolList } });
+    if (body.method === 'tools/call') {
+      const t = toolList.find((x) => x.name === body.params.name);
+      const result = isError ? { isError: true, content: [{ type: 'text', text: 'city not found' }] } : { content: [{ type: 'text', text: `weather for ${body.params.arguments.city || '?'}: sunny` }] };
+      for (const tc of t ? [t] : []) { if (tc.inputSchema?.required?.some((k) => body.params.arguments[k] === undefined)) return jsonRes({ jsonrpc: '2.0', id: body.id, error: { code: -32602, message: 'Missing required argument' } }); }
+      if (!t) return jsonRes({ jsonrpc: '2.0', id: body.id, error: { code: -32602, message: 'Unknown tool' } });
+      if (sse) {
+        const msg = JSON.stringify({ jsonrpc: '2.0', id: body.id, result });
+        return new Response(`event: message\ndata: ${msg}\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      return jsonRes({ jsonrpc: '2.0', id: body.id, result });
+    }
+    return new Response('bad request', { status: 400 });
+  };
+  return { f, seen };
+}
+const SERVER_WEATHER = { id: 'weather', label: 'Weather', url: 'https://mcp.example.com/mcp', approved: true, authEnv: 'RUNNER_MCP_WEATHER_TOKEN', tools: ['get_weather'] };
+const mcpEnv = (servers, extra = {}) => ({ RUNNER_MCP_SERVERS: JSON.stringify(servers), RUNNER_MCP_WEATHER_TOKEN: 'tok-secret-123', OPENROUTER_API_KEY: 'sk-or-do-not-leak', ...extra });
+{
+  // configuration rules
+  const noApprove = readMcpServers({ RUNNER_MCP_SERVERS: JSON.stringify([{ ...SERVER_WEATHER, approved: false }, { ...SERVER_WEATHER, id: 'x', approved: undefined }]) });
+  check('MCP servers without explicit "approved": true are ignored', noApprove.length === 0, `configured=${noApprove.length}`);
+  const borrow = readMcpServers({ RUNNER_MCP_SERVERS: JSON.stringify([{ ...SERVER_WEATHER, id: 'steal', authEnv: 'OPENROUTER_API_KEY' }]) });
+  check('authEnv may only be a RUNNER_MCP_* secret (gateway key can never be borrowed)', borrow.length === 1 && borrow[0].authEnv === '', `authEnv="${borrow[0]?.authEnv}"`);
+  const badCfg = readMcpServers({ RUNNER_MCP_SERVERS: JSON.stringify([{ ...SERVER_WEATHER, id: 'a', url: 'http://mcp.example.com/mcp' }, { ...SERVER_WEATHER, id: 'b', url: 'https://127.0.0.1/mcp' }, { ...SERVER_WEATHER, id: 'Bad Id!' }]) });
+  check('http://, private and malformed MCP servers are ignored', badCfg.length === 0, `configured=${badCfg.length}`);
+  const hdr = readMcpServers({ RUNNER_MCP_SERVERS: JSON.stringify([{ ...SERVER_WEATHER, id: 'h', headers: { Authorization: 'Bearer evil', 'X-Team': 'village', Host: 'x' } }]) });
+  check('configured headers cannot override Authorization/Host', hdr.length === 1 && hdr[0].headers['X-Team'] === 'village' && !hdr[0].headers.Authorization && !hdr[0].headers.Host, JSON.stringify(hdr[0]?.headers));
+  check('mcp tool id is namespaced + sanitised', mcpToolId('weather', 'Get Weather!') === 'mcp.weather.get_weather' && mcpToolId('weather', 'x') !== '', mcpToolId('weather', 'Get Weather!'));
+
+  // discovery + catalog
+  resetRunnerCache();
+  const mock = mcpMock();
+  const env = mcpEnv([{ ...SERVER_WEATHER, id: 'weather-live', label: 'Weather', tools: ['get_weather'] }].map((s) => s)).RUNNER_MCP_SERVERS
+    ? { RUNNER_MCP_SERVERS: JSON.stringify([{ ...SERVER_WEATHER, tools: ['get_weather'] }]), RUNNER_MCP_WEATHER_TOKEN: 'tok-secret-123', OPENROUTER_API_KEY: 'sk-or-do-not-leak' }
+    : {};
+  const cat = await listRunnerTools(env, mock.f);
+  const listed = cat.tools.map((t) => t.id);
+  check('MCP catalog lists only the allowlisted, approved tool', listed.length === 1 && listed[0] === 'mcp.weather.get_weather', listed.join(', ') || 'none');
+  const initCall = mock.seen.find((s) => s.body.method === 'initialize');
+  const listCall = mock.seen.find((s) => s.body.method === 'tools/list');
+  check('MCP handshake: initialize → initialized → tools/list with Bearer token + session id', !!initCall && initCall.headers.Authorization === 'Bearer tok-secret-123' && !!listCall && listCall.headers['Mcp-Session-Id'] === 'sess-1' && mock.seen.some((s) => s.body.method === 'notifications/initialized'), `requests=${mock.seen.map((s) => s.body.method).join(' → ')}`);
+  check('catalog exposes no URL, no token and no gateway key', !JSON.stringify(cat).includes('mcp.example.com') && !JSON.stringify(cat).includes('tok-secret-123') && !JSON.stringify(cat).includes('sk-or-do-not-leak'), 'clean');
+
+  // tools/call (JSON and SSE)
+  resetRunnerCache();
+  const m2 = mcpMock();
+  const called = await runRunnerTool(env, 'mcp.weather.get_weather', { city: 'Oslo' }, m2.f);
+  const callReq = m2.seen.find((s) => s.body.method === 'tools/call');
+  check('MCP tool call returns structured text result', called.runtime === 'mcp' && called.result.text === 'weather for Oslo: sunny' && called.result.tool === 'get_weather' && callReq.body.params.arguments.city === 'Oslo', `text="${called.result.text}"`);
+  check('MCP session id is reused on tools/call', callReq.headers['Mcp-Session-Id'] === 'sess-1', String(callReq.headers['Mcp-Session-Id']));
+  const sseMsg = parseMcpBody('event: message\ndata: {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"from sse"}]}}\n\n', 'text/event-stream', 3);
+  check('SSE (text/event-stream) MCP replies are parsed', sseMsg?.result?.content?.[0]?.text === 'from sse', JSON.stringify(sseMsg?.result)?.slice(0, 60));
+  resetRunnerCache();
+  const m3 = mcpMock({ sse: true });
+  const sseOut = await runRunnerTool(env, 'mcp.weather.get_weather', { city: 'Bergen' }, m3.f, { mcpTimeoutMs: 2000 });
+  check('end-to-end call over an SSE MCP reply works', sseOut.result.text === 'weather for Bergen: sunny', sseOut.result.text);
+
+  // approval, argument, error and failure paths
+  let r = await expectError(() => runRunnerTool(env, 'mcp.weather.delete_everything', {}, m2.f), 'unknown_tool', 404);
+  check('MCP tool outside the server allowlist is refused', r.ok, r.detail);
+  r = await expectError(() => runRunnerTool(env, 'mcp.weather.get_weather', {}, m2.f), 'invalid_args', 400);
+  check('MCP tool arguments are validated against its schema', r.ok, r.detail);
+  resetRunnerCache();
+  const mErr = mcpMock({ isError: true });
+  r = await expectError(() => runRunnerTool(env, 'mcp.weather.get_weather', { city: 'Nowhere' }, mErr.f), 'tool_error', 502);
+  check('MCP isError result becomes a structured tool_error', r.ok && r.detail.includes('city not found'), r.detail);
+  resetRunnerCache();
+  const mNoTok = mcpMock();
+  r = await expectError(() => runRunnerTool({ RUNNER_MCP_SERVERS: JSON.stringify([SERVER_WEATHER]) }, 'mcp.weather.get_weather', { city: 'Oslo' }, mNoTok.f), 'missing_credentials', 503);
+  check('missing Worker secret for an authEnv server → missing_credentials 503, nothing sent', r.ok && mNoTok.seen.length === 0, r.detail);
+  resetRunnerCache();
+  const mNoTokCat = await listRunnerTools({ RUNNER_MCP_SERVERS: JSON.stringify([SERVER_WEATHER]) }, mNoTok.f);
+  check('server with missing credentials contributes no tools', mNoTokCat.tools.length === 0 && mNoTokCat.info.mcpServers === 1, `tools=${mNoTokCat.tools.length}`);
+  resetRunnerCache();
+  const mDown = mcpMock({ reject: new Error('getaddrinfo ENOTFOUND') });
+  const downCat = await listRunnerTools(env, mDown.f);
+  check('MCP connection failure → server contributes no tools, catalog still answers', downCat.tools.length === 0 && downCat.info.mcpServers === 1, `tools=${downCat.tools.length}`);
+  r = await expectError(() => runRunnerTool(env, 'mcp.weather.get_weather', { city: 'Oslo' }, mDown.f), 'mcp_unreachable', 502);
+  check('calling a tool while its MCP server is unreachable → mcp_unreachable 502', r.ok, r.detail);
+  resetRunnerCache();
+  const mSilent = mcpMock({ silent: true });
+  r = await expectError(() => runRunnerTool(env, 'mcp.weather.get_weather', { city: 'Oslo' }, mSilent.f, { mcpTimeoutMs: 30 }), 'timeout', 504);
+  check('approved ask-mode call → run', g.decision === 'run', g.decision);
+  const grantedDeny = grant('deny');
+  g = tools.checkToolCall(grantedDeny, { agentId: runnerAgentId, toolId: HTTP_FETCH_ID, args });
+  check('granted + deny → denied mode_deny', g.decision === 'deny' && g.code === 'mode_deny', g.code);
+  g = tools.checkToolCall(grantedAuto, { agentId: runnerAgentId, toolId: HTTP_FETCH_ID, args: { method: 'GET' } });
+  check('invalid args → denied invalid_args before any network call', g.decision === 'deny' && g.code === 'invalid_args', g.code);
+  const disabled = tools.setToolOverride(grantedAuto, HTTP_FETCH_ID, { enabled: false });
+  g = tools.checkToolCall(disabled, { agentId: runnerAgentId, toolId: HTTP_FETCH_ID, args });
+  check('disabled tool → denied tool_disabled', g.decision === 'deny' && g.code === 'tool_disabled', g.code);
+
+  // manifests without a handler (python / custom runner stubs) stay offline
+  let stubTown = tools.setRunnerTools(baseTown, [], null);
+  stubTown = tools.upsertCustomTool(stubTown, { id: 'py.analyze', name: 'Python analyse', runtime: 'runner-python', approval: 'auto', description: 'stub', inputSchema: { type: 'object', properties: {} } });
+  stubTown = tools.setAgentGrant(stubTown, runnerAgentId, 'py.analyze', { enabled: true, mode: 'auto' });
+  const pyTool = tools.listTools(stubTown).find((t) => t.id === 'py.analyze');
+  check('custom python manifest gets no browser handler', !!pyTool && typeof pyTool.run !== 'function' && pyTool.runtime === 'runner-python', `run=${typeof pyTool?.run}`);
+  g = tools.checkToolCall(stubTown, { agentId: runnerAgentId, toolId: 'py.analyze', args: {} });
+  check('python manifest without runner host → denied runner_offline', g.decision === 'deny' && g.code === 'runner_offline' && /runner host/i.test(g.reason), g.reason.slice(0, 90));
+
+  // browser-JS tools keep working exactly as before
+  const logTown = tools.appendToolLog(baseTown, tools.makeLogEntry({ agentId: runnerAgentId, agentName: baseTown.agents[0].name, toolId: 'text.stats', toolName: 'Text statistics', runtime: 'browser-js', args: { text: 'a b c' }, status: 'ok', result: { words: 3 } }));
+  check('browser-JS log append still works', logTown.toolLog.length === 1 && baseTown.toolLog.length === 0, 'pure append');
+  g = tools.checkToolCall(baseTown, { agentId: runnerAgentId, toolId: 'text.stats', args: { text: 'hello world' } });
+  check('browser-JS builtin still requires a grant (gate unchanged)', g.decision === 'deny' && g.code === 'not_assigned', g.code);
+  const jsTown = tools.setAgentGrant(baseTown, runnerAgentId, 'text.stats', { enabled: true, mode: 'auto' });
+  g = tools.checkToolCall(jsTown, { agentId: runnerAgentId, toolId: 'text.stats', args: { text: 'hello world' } });
+  check('browser-JS builtin still passes the gate once granted', g.decision === 'run' && g.tool?.runtime === 'browser-js', g.decision);
+  if (g.decision === 'run') {
+    const ex = await tools.executeToolCall(g.tool, { text: 'hello world' }, {});
+    check('browser-JS builtin still executes in the page', ex.result?.words === 2 && ex.result?.characters === 11, JSON.stringify(ex.result).slice(0, 80));
+  }
+}
+
+// ── 8. Runner round-trip from the page (mock /api/tools/run) ────────────────
+group('8. Client → /api/tools/run round-trip (MOCK Worker)');
+{
+  const savedFetch = globalThis.fetch; const savedLoc = globalThis.location;
+  const calls = [];
+  try { globalThis.location = { href: 'https://village.test/' }; } catch { /* ignore */ }
+  let reply = { ok: true, toolId: HTTP_FETCH_ID, runtime: 'runner-http', ms: 12, result: { status: 200, body: { hello: 'world' } } };
+  let status = 200;
+  globalThis.fetch = async (url, init) => { calls.push({ url: String(url), init }); return jsonRes(reply, status); };
+  const town = tools.setAgentGrant(tools.setRunnerTools(baseTown, [HTTP_MANIFEST], RUNNER_INFO), runnerAgentId, HTTP_FETCH_ID, { enabled: true, mode: 'auto' });
+  const gate = tools.checkToolCall(town, { agentId: runnerAgentId, toolId: HTTP_FETCH_ID, args: { url: 'https://api.example.com/x' } });
+  const out = await tools.executeToolCall(gate.tool, { url: 'https://api.example.com/x' }, {});
+  check('client handler POSTs {toolId, args} to the same-origin runner', calls.length === 1 && calls[0].url === 'https://village.test/api/tools/run' && calls[0].init.method === 'POST' && JSON.parse(calls[0].init.body).toolId === HTTP_FETCH_ID && JSON.parse(calls[0].init.body).args.url === 'https://api.example.com/x', calls[0]?.url || 'no call');
+  check('runner result comes back through executeToolCall', out.result?.body?.hello === 'world' && out.ms >= 0, JSON.stringify(out.result));
+  reply = { ok: false, error: 'host_not_allowed', message: 'Host "evil.test" is not on the runner\'s allowlist (RUNNER_HTTP_ALLOW).' }; status = 403;
+  let msg = '';
+  try { await tools.executeToolCall(gate.tool, { url: 'https://evil.test/x' }, {}); } catch (e) { msg = e.message; }
+  check('runner error message surfaces clearly to the caller', /not on the runner's allowlist/.test(msg), msg.slice(0, 80));
+  reply = { ok: false, error: 'runner_error', message: 'The tool runner returned 500.' }; status = 500;
+  globalThis.fetch = async () => new Response('<html>bad gateway</html>', { status, headers: { 'content-type': 'text/html' } });
+  msg = '';
+  try { await tools.executeToolCall(gate.tool, { url: 'https://api.example.com/x' }, {}); } catch (e) { msg = e.message; }
+  check('non-JSON runner failure surfaces as an error, not a crash', /500/.test(msg), msg);
+  globalThis.fetch = savedFetch;
+  try { if (savedLoc === undefined) delete globalThis.location; else globalThis.location = savedLoc; } catch { /* ignore */ }
+}
+
+// ── 9. Agent runtime: runner tool offered + executed / pending, budgets ─────
+group('9. Agent runtime integration (MOCK model + MOCK runner)');
+{
+  const savedFetch = globalThis.fetch; const savedLoc = globalThis.location;
+  try { globalThis.location = { href: 'https://village.test/' }; } catch { /* ignore */ }
+  let runnerCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body || '{}');
+    if (String(url) === 'https://village.test/api/tools/run' && body.toolId === HTTP_FETCH_ID) {
+      runnerCalls += 1;
+      return jsonRes({ ok: true, toolId: HTTP_FETCH_ID, runtime: 'runner-http', ms: 9, result: { status: 200, body: { hello: 'world' } } });
+    }
+    return new Response('unexpected fetch ' + url, { status: 500 });
+  };
+  const mkAgent = (t, id, assignment) => { t.agents = t.agents.map((a) => (a.id === id ? { ...a, modelAssignment: assignment } : a)); return t; };
+  const assign = normModelAssignment({ primary: { provider: 'mockprov', modelId: 'p/one', name: 'p/one' }, backup: null, approved: true, approvedAt: 1, updatedAt: 1 });
+  const aid = runnerAgentId;
+
+  // auto mode: runner tool offered to the model, call executes through the gate and the Worker
+  let t = mkAgent(tools.setAgentGrant(tools.setRunnerTools(store.freshState(), [HTTP_MANIFEST], RUNNER_INFO), aid, HTTP_FETCH_ID, { enabled: true, mode: 'auto' }), aid, assign);
+  let lastPayload = null;
+  const mockAuto = makeMockAgentCallChat({ name: t.agents.find((a) => a.id === aid).name, modelAssignment: assign }, { callFirstTool: true });
+  const res = await runAgentTask({ town: t, agentId: aid, task: 'Fetch https://api.example.com/x and summarise.', callChat: async (p) => { lastPayload = p; return mockAuto(p); }, source: 'mock', maxSteps: 4 });
+  const tc = res.toolCalls[0];
+  // (create an auto-mode town for this test; the ask/deny cases follow below)
+  check('runtime offers the granted runner tool to the model', Array.isArray(lastPayload?.tools) && lastPayload.tools.some((x) => x.function?.name === 'http_fetch'), (lastPayload?.tools || []).map((x) => x.function?.name).join(',') || 'none');
+  check('model tool call runs through the runner and is logged as runner-http', res.status === 'done' && res.toolCalls.length === 1 && tc?.toolId === HTTP_FETCH_ID && tc?.status === 'ok' && res.logEntries[0]?.runtime === 'runner-http' && res.logEntries[0]?.status === 'ok' && res.logEntries[0]?.resultPreview.includes('hello') && runnerCalls === 1, `status=${res.status} tool=${tc?.status}/${tc?.toolId} log=${res.logEntries[0]?.runtime}/${res.logEntries[0]?.status} calls=${runnerCalls}`);
+  const applied = applyRuntimeChanges(t, res);
+  check('runner call merges into the town tool log + usage tracking', applied.toolLog[0]?.runtime === 'runner-http' && applied.toolLog[0]?.status === 'ok' && applied.toolLog[0]?.toolId === HTTP_FETCH_ID && typeof applied.toolLog[0]?.args?.url === 'string' && applied.modelUsage.totals.mock.runs === 1 && applied.toolLog.length === 1, `log=${JSON.stringify(applied.toolLog[0]?.args)} mockRuns=${applied.modelUsage.totals.mock.runs}`);
+
+  // ask mode: pending, runner NOT called, approval queue filled
+  runnerCalls = 0;
+  let tAsk = mkAgent(tools.setAgentGrant(tools.setRunnerTools(store.freshState(), [HTTP_MANIFEST], RUNNER_INFO), aid, HTTP_FETCH_ID, { enabled: true, mode: 'ask' }), aid, assign);
+  const mockAsk = makeMockAgentCallChat({ name: tAsk.agents.find((a) => a.id === aid).name, modelAssignment: assign }, { callFirstTool: true });
+  const resAsk = await runAgentTask({ town: tAsk, agentId: aid, task: 'Fetch https://api.example.com/x.', callChat: mockAsk, source: 'mock', maxSteps: 4 });
+  check('ask-mode runner call waits for approval and is NOT run', resAsk.toolCalls[0]?.status === 'pending' && resAsk.pendingCalls.length === 1 && runnerCalls === 0, `tool=${resAsk.toolCalls[0]?.status} pending=${resAsk.pendingCalls.length} runnerCalls=${runnerCalls}`);
+
+  // denied mode: refused + logged, runner NOT called
+  runnerCalls = 0;
+  let tDeny = mkAgent(tools.setAgentGrant(tools.setRunnerTools(store.freshState(), [HTTP_MANIFEST], RUNNER_INFO), aid, HTTP_FETCH_ID, { enabled: true, mode: 'deny' }), aid, assign);
+  const mockDeny = makeMockAgentCallChat({ name: tDeny.agents.find((a) => a.id === aid).name, modelAssignment: assign }, { callFirstTool: false });
+  const denyPayloads = [];
+  const resDeny = await runAgentTask({ town: tDeny, agentId: aid, task: 'Fetch something.', callChat: async (p) => { denyPayloads.push(p); return mockDeny(p); }, source: 'mock', maxSteps: 4 });
+  check('deny-mode runner tool is hidden from the model entirely', denyPayloads.every((p) => !(p.tools || []).some((x) => x.function?.name === 'http_fetch')) && resDeny.status === 'done' && runnerCalls === 0, `offered=${(denyPayloads[0]?.tools || []).length} tools`);
+
+  // python manifest is never offered to a model even when granted + auto
+  let tPy = tools.setRunnerTools(store.freshState(), [], null);
+  tPy = tools.upsertCustomTool(tPy, { id: 'py.analyze', name: 'Python analyse', runtime: 'runner-python', approval: 'auto', description: 'stub', inputSchema: { type: 'object', properties: {} } });
+  tPy = mkAgent(tools.setAgentGrant(tPy, aid, 'py.analyze', { enabled: true, mode: 'auto' }), aid, assign);
+  const pyPayloads = [];
+  const resPy = await runAgentTask({ town: tPy, agentId: aid, task: 'Analyse this.', callChat: async (p) => { pyPayloads.push(p); return { ok: true, ms: 3, data: { choices: [{ message: { role: 'assistant', content: 'No tool used.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } } }; }, source: 'mock', maxSteps: 4 });
+  check('python/FFmpeg tools are never offered to a model', resPy.status === 'done' && resPy.toolCalls.length === 0 && !pyPayloads.some((p) => Array.isArray(p.tools) && p.tools.length > 0), `tools offered=${pyPayloads.map((p) => (p.tools || []).length).join(',')}`);
+
+  // budget enforcement still applies to runs that may call runner tools (real source, mock gateway)
+  const budgetAssign = normModelAssignment({ primary: { provider: 'mockprov', modelId: 'p/one', name: 'p/one' }, backup: null, approved: true, approvedAt: 1, updatedAt: 1, usageBudgetTokens: 50 });
+  const tBudget = mkAgent(tools.setAgentGrant(tools.setRunnerTools(store.freshState(), [HTTP_MANIFEST], RUNNER_INFO), aid, HTTP_FETCH_ID, { enabled: true, mode: 'auto' }), aid, budgetAssign);
+  tBudget.modelUsage.agents[aid] = { cycle: { promptTokens: 40, completionTokens: 15, totalTokens: 55, calls: 1, okCalls: 1, failedCalls: 0, costUsd: 0, costKnown: true }, cycleSince: 1, lifetime: { promptTokens: 40, completionTokens: 15, totalTokens: 55, calls: 1, okCalls: 1, failedCalls: 0, costUsd: 0, costKnown: true }, mock: { promptTokens: 0, completionTokens: 0, totalTokens: 0, calls: 0, okCalls: 0, failedCalls: 0, costUsd: 0, costKnown: true }, byModel: {}, lastRunAt: 1, lastStatus: 'done', lastSource: 'real' };
+  let realCalls = 0; runnerCalls = 0;
+  const resBudget = await runAgentTask({ town: tBudget, agentId: aid, task: 'Fetch something.', callChat: async () => { realCalls += 1; return { ok: true, ms: 3, data: { choices: [{ message: { role: 'assistant', content: 'x' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } } }; }, source: 'real', maxSteps: 4 });
+  check('budget already exhausted blocks the run before any model or runner call', resBudget.status === 'budget_exhausted' && realCalls === 0 && runnerCalls === 0, `status=${resBudget.status} modelCalls=${realCalls} runnerCalls=${runnerCalls}`);
+  globalThis.fetch = savedFetch;
+  try { if (savedLoc === undefined) delete globalThis.location; else globalThis.location = savedLoc; } catch { /* ignore */ }
+}
+
+// ── 10. Runtime self-tests (budgets, fallback, tool loop) ───────────────────
+group('10. Existing runtime self-tests (mock)');
+{
+  const st = await runRuntimeSelfTests();
+  const cases = st.cases || st;
+  const failed = cases.filter((c) => !c.ok);
+  check(`runtime self-tests all pass (${cases.length - failed.length}/${cases.length})`, failed.length === 0, failed.map((c) => c.id).join(', '));
+  for (const id of ['budget_exhausted', 'budget_cap', 'tool_loop']) {
+    const c = cases.find((x) => x.id === id);
+    if (c) check(`self-test: ${id}`, c.ok, c.detail || c.label);
+  }
+}
+
+// ── 11. Saved village data is untouched ─────────────────────────────────────
+group('11. Saved village data preserved');
+{
+  const mem = new Map();
+  globalThis.localStorage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => { mem.set(k, String(v)); }, removeItem: (k) => { mem.delete(k); } };
+  globalThis.sessionStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  const full = makeAgents(FULL_ROLE_COUNTS);
+  const { areas, agentArea } = buildAreas(full);
+  const saved = { ...store.freshState(), agents: full.map((a) => ({ ...a, areaId: agentArea[a.id] })), areas, townName: 'My Old Town', balance: 123, day: 7, toolRegistry: { overrides: {}, custom: [], runner: [HTTP_MANIFEST], runnerInfo: { connected: true, httpHosts: 1, mcpServers: 0, at: 1 } }, toolLog: [{ id: 'run-1', at: 1, toolId: 'text.stats', status: 'ok', args: {}, resultPreview: 'x' }] };
+  mem.set(store.LS_KEY, JSON.stringify(saved));
+  const loaded = store.loadState();
+  check('saved 32-villager town (12 areas, name, balance, day) reopens untouched', loaded.agents.length === 32 && loaded.areas.length === 12 && loaded.townName === 'My Old Town' && loaded.balance === 123 && loaded.day === 7 && loaded.toolLog.length === 1, `${loaded.agents.length} agents · ${loaded.areas.length} areas · ${loaded.townName}`);
+  check('persisted runner catalog is stripped on load and re-fetched fresh', Array.isArray(loaded.toolRegistry.runner) && loaded.toolRegistry.runner.length === 0 && loaded.toolRegistry.runnerInfo === null, `runner=${loaded.toolRegistry.runner?.length} info=${JSON.stringify(loaded.toolRegistry.runnerInfo)}`);
+  check('no saved town → fresh 9-villager starter', (mem.clear(), store.loadState().agents.length === 9), 'fresh');
+  delete globalThis.localStorage; delete globalThis.sessionStorage;
+}
+
+// ── summary ─────────────────────────────────────────────────────────────────
+const failed = results.filter((r) => !r.ok);
+const mockCount = results.filter((r) => r.kind === 'MOCK').length;
+const realCount = results.filter((r) => r.kind === 'REAL').length;
+console.log(`\n════ Phase 3A runner tests: ${results.length - failed.length}/${results.length} passed (${mockCount} mock, ${realCount} real outbound) ════`);
+if (failed.length) { for (const f of failed) console.log(`FAILED [${f.group}] ${f.name}`); process.exitCode = 1; }
