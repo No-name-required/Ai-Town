@@ -1,14 +1,22 @@
-// Phase 3B runner host tests — M0 (auth + manifest + health) and M1 (Python jobs).
+// Phase 3B runner host tests — M0 (auth + manifest + health), M1 (Python jobs) and M2 (FFmpeg jobs).
 // Runs with plain Node:  node scripts/phase3b-runner-host-tests.mjs
 //
-// Labels: [UNIT] pure functions; [REAL LOCAL] an actual runner host process, actual Python child
-// processes and real HTTP on 127.0.0.1. Nothing here touches the internet or any deployment.
+// Labels: [UNIT] pure functions; [REAL LOCAL] an actual runner host process, actual Python/FFmpeg
+// child processes, a throwaway media HTTP server and real HTTP on 127.0.0.1. Nothing here touches
+// the internet or any deployment.
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { signHeaders, signatureFor, verifyRequest } from '../runner/auth.mjs';
 import { runProcess } from '../runner/process.mjs';
 import { manifest, validateScriptArgs, runPythonJob, PY_SCRIPTS, runJob } from '../runner/jobs.mjs';
+import {
+  MEDIA_PRESETS, MEDIA_PRESET_IDS, MAX_MEDIA_OUTPUT_BYTES, FFMPEG_PROBE_TOOL_ID, FFMPEG_TRANSCODE_TOOL_ID,
+  parseMediaAllow, validateProbeArgs, validateTranscodeArgs, summarizeProbe, runFfmpegTranscode,
+} from '../runner/media.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER = path.join(ROOT, 'runner', 'server.mjs');
@@ -35,7 +43,7 @@ function startServer(extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [SERVER], {
       cwd: ROOT,
-      env: { ...process.env, RUNNER_HOST_SECRET: SECRET, RUNNER_HOST_PORT: '0', RUNNER_HOST_BIND: '127.0.0.1', RUNNER_HOST_RATE_MAX: '500', ...extraEnv },
+      env: { ...process.env, RUNNER_HOST_SECRET: SECRET, RUNNER_HOST_PORT: '0', RUNNER_HOST_BIND: '127.0.0.1', RUNNER_HOST_RATE_MAX: '500', RUNNER_MEDIA_ALLOW: '', ...extraEnv },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let buf = '';
@@ -121,8 +129,83 @@ titleNow = '2. manifest';
   check('UNIT', 'manifest lists py.script with runtime runner-python', tool?.id === 'py.script' && tool?.runtime === 'runner-python', tool?.id);
   check('UNIT', 'script enum is exactly json_stats, csv_summary, regex_extract', JSON.stringify(tool?.inputSchema?.properties?.script?.enum) === JSON.stringify(PY_SCRIPTS) && PY_SCRIPTS.join(',') === 'json_stats,csv_summary,regex_extract', (PY_SCRIPTS || []).join(','));
   check('UNIT', 'manifest schema requires script + args (compatible with Worker validateRunnerArgs)', Array.isArray(tool?.inputSchema?.required) && tool.inputSchema.required.includes('script') && tool.inputSchema.required.includes('args') && tool.inputSchema.properties.args.type === 'object');
-  check('UNIT', 'M1 manifest has no FFmpeg job yet', !JSON.stringify(m).includes('ffmpeg'), '');
+  check('UNIT', 'with no allowlisted media the manifest lists only py.script (no FFmpeg tools)', m.tools?.length === 1 && !JSON.stringify(m).includes('ffmpeg'), m.tools?.map((t) => t.id).join(','));
   check('UNIT', 'manifest leaks no URL, secret or host path', !/https?:\/\/|secret|password|\/app|\/home/i.test(JSON.stringify(m)));
+
+  // ── M2 unit: media allowlist, FFmpeg manifests, arg validation, probe summary ──
+  const allowText = 'clip=https://media.example/clip.mp4, tone=https://media.example/tone.mp3';
+  const allow = parseMediaAllow(allowText);
+  check('UNIT', 'parseMediaAllow accepts https "id=url" entries (comma separated)', allow.errors.length === 0 && allow.entries.size === 2 && allow.entries.get('clip') === 'https://media.example/clip.mp4' && allow.entries.get('tone') === 'https://media.example/tone.mp3', JSON.stringify([...allow.entries.keys()]));
+  check('UNIT', 'parseMediaAllow accepts plain http for loopback hosts only', (() => { const a = parseMediaAllow('local=http://127.0.0.1:8799/a.mp4'); return a.entries.size === 1 && a.errors.length === 0; })(), '');
+  const badAllows = [
+    ['insecure=http://media.example/a.mp4', 'must use https', 0],
+    ['creds=https://user:pw@media.example/a.mp4', 'must not contain credentials', 0],
+    ['Bad Id=https://media.example/a.mp4', 'invalid media id', 0],
+    ['nourl', 'without "id=url"', 0],
+    ['a=https://media.example/a.mp4,a=https://media.example/b.mp4', 'duplicate media id', 1], // first kept, duplicate dropped
+  ];
+  for (const [text, needle, kept] of badAllows) {
+    const a = parseMediaAllow(text);
+    check('UNIT', `parseMediaAllow rejects bad entry (${needle})`, a.entries.size === kept && a.errors.some((e) => e.includes(needle)), `${a.entries.size} kept; ${a.errors.join('; ') || 'accepted'}`);
+  }
+  const dup = parseMediaAllow('a=https://media.example/a.mp4,a=https://media.example/b.mp4');
+  check('UNIT', 'duplicate media id keeps the first URL, not the later one', dup.entries.get('a') === 'https://media.example/a.mp4', dup.entries.get('a') || '');
+  check('UNIT', 'parseMediaAllow error reasons never include the URL', parseMediaAllow('bad=http://media.example/secret-path.mp4').errors.every((e) => !e.includes('secret-path') && !e.includes('media.example')));
+  check('UNIT', 'parseMediaAllow rejects non-http(s) URLs', parseMediaAllow('x=ftp://media.example/a.mp4').entries.size === 0, '');
+
+  const mm = manifest({ mediaAllow: allow });
+  const probe = mm.tools?.find((t) => t.id === FFMPEG_PROBE_TOOL_ID);
+  const transcode = mm.tools?.find((t) => t.id === FFMPEG_TRANSCODE_TOOL_ID);
+  check('UNIT', 'manifest with media lists py.script + ffmpeg.probe + ffmpeg.transcode', mm.tools?.length === 3 && mm.tools[0].id === 'py.script' && !!probe && !!transcode, mm.tools?.map((t) => t.id).join(','));
+  check('UNIT', 'FFmpeg tools declare runtime runner-ffmpeg, approval ask, and a Worker-compatible schema', [probe, transcode].every((t) => t?.runtime === 'runner-ffmpeg' && t?.approval === 'ask' && t?.inputSchema?.type === 'object' && Array.isArray(t?.inputSchema?.required)) && JSON.stringify(probe?.inputSchema?.required) === JSON.stringify(['media']) && JSON.stringify(transcode?.inputSchema?.required) === JSON.stringify(['media', 'preset']), JSON.stringify(probe?.inputSchema?.required));
+  check('UNIT', 'ffmpeg.probe media enum contains only the allowlisted ids', JSON.stringify(probe?.inputSchema?.properties?.media?.enum) === JSON.stringify(['clip', 'tone']), JSON.stringify(probe?.inputSchema?.properties?.media?.enum));
+  check('UNIT', 'ffmpeg.transcode presets are exactly mp4-720p, mp3-128k, gif-480', JSON.stringify(transcode?.inputSchema?.properties?.preset?.enum) === JSON.stringify(MEDIA_PRESET_IDS) && MEDIA_PRESET_IDS.join(',') === 'mp4-720p,mp3-128k,gif-480', MEDIA_PRESET_IDS.join(','));
+  check('UNIT', 'FFmpeg manifest leaks no media URL, secret or host path', !/https?:\/\/|media\.example|secret|password|\/app|\/home|\/tmp/i.test(JSON.stringify(mm)), '');
+  check('UNIT', 'transcode output cap keeps base64 + envelope under the 256 KB stdout cap', Math.ceil(MAX_MEDIA_OUTPUT_BYTES / 3) * 4 + 2048 < 256 * 1024 && MAX_MEDIA_OUTPUT_BYTES === 160 * 1024, `${MAX_MEDIA_OUTPUT_BYTES} B binary → ${Math.ceil(MAX_MEDIA_OUTPUT_BYTES / 3) * 4} B base64`);
+
+  check('UNIT', 'valid ffmpeg.probe args accepted', validateProbeArgs({ media: 'clip' }, allow).length === 0);
+  check('UNIT', 'valid ffmpeg.transcode args accepted for every preset', MEDIA_PRESET_IDS.every((preset) => validateTranscodeArgs({ media: 'tone', preset }, allow).length === 0));
+  const badProbe = [
+    [{}, 'Missing required field "media"'],
+    [{ media: 'nope' }, 'must be one of: clip, tone'],
+    [{ media: 'https://media.example/clip.mp4' }, 'must be one of'],
+    [{ media: 42 }, 'must be text'],
+    [{ media: 'clip', extra: 1 }, 'Unknown argument "extra"'],
+  ];
+  for (const [args, needle] of badProbe) {
+    const e = validateProbeArgs(args, allow);
+    check('UNIT', `invalid ffmpeg.probe args rejected (${needle})`, e.length > 0 && e.join('; ').includes(needle), e.join('; ') || 'accepted');
+  }
+  check('UNIT', 'ffmpeg.probe rejects a non-object args value', validateProbeArgs([1], allow).some((x) => x.includes('JSON object')));
+  const empty = parseMediaAllow('');
+  check('UNIT', 'ffmpeg.probe with no allowlist explains that no media is configured', validateProbeArgs({ media: 'clip' }, empty).some((x) => x.includes('no media sources are configured')) && JSON.stringify(manifest({ mediaAllow: empty }).tools?.length) === '1', '');
+  const badTranscode = [
+    [{ media: 'clip' }, 'Missing required field "preset"'],
+    [{ preset: 'mp4-720p' }, 'Missing required field "media"'],
+    [{ media: 'nope', preset: 'mp4-720p' }, 'must be one of: clip, tone'],
+    [{ media: 'clip', preset: 'mp4-4k' }, `"preset" must be one of: ${MEDIA_PRESET_IDS.join(', ')}`],
+    [{ media: 'clip', preset: 'mp4-720p', filter: '-vf x' }, 'Unknown argument "filter"'],
+    [{ media: 'clip', preset: 1080 }, 'must be text'],
+  ];
+  for (const [args, needle] of badTranscode) {
+    const e = validateTranscodeArgs(args, allow);
+    check('UNIT', `invalid ffmpeg.transcode args rejected (${needle})`, e.length > 0 && e.join('; ').includes(needle), e.join('; ') || 'accepted');
+  }
+
+  const fakeProbe = {
+    format: { format_name: 'mov,mp4', format_long_name: 'secret https://media.example/x.mp4', duration: '2.0', size: '44375', bit_rate: '177500', filename: 'https://media.example/clip.mp4', tags: { title: '/home/runner/secret', comment: 'http://internal' } },
+    streams: [
+      { index: 0, codec_type: 'video', codec_name: 'h264', codec_long_name: 'long', width: 160, height: 120, r_frame_rate: '10/1', duration: '2.0', bit_rate: '100000', tags: { filename: '/srv/secret' } },
+      { index: 1, codec_type: 'audio', codec_name: 'aac', sample_rate: '44100', channels: 1, channel_layout: 'mono', duration: '2.0' },
+    ],
+  };
+  const sum = summarizeProbe(fakeProbe, 'clip');
+  const sumText = JSON.stringify(sum);
+  check('UNIT', 'summarizeProbe keeps format and stream facts', sum.media === 'clip' && sum.format.durationSec === 2 && sum.format.sizeBytes === 44375 && sum.format.bitRate === 177500 && sum.streams.length === 2 && sum.streams[0].width === 160 && sum.streams[0].frameRate === '10/1' && sum.streams[1].sampleRate === 44100 && sum.streams[1].channels === 1, sumText.slice(0, 120) + '…');
+  check('UNIT', 'summarizeProbe drops filename, tags and every URL/path from raw ffprobe output', !/secret|media\.example|internal|http|filename|tags|\/home|\/srv/i.test(sumText) && sum.format.formatName === 'mov,mp4', sumText.includes('secret') ? sumText.slice(0, 200) : 'clean');
+  const many = summarizeProbe({ format: {}, streams: Array.from({ length: 25 }, (_, i) => ({ index: i, codec_type: 'data' })) }, 'clip');
+  check('UNIT', 'summarizeProbe lists at most 20 streams and flags truncation', many.streams.length === 20 && many.streamCount === 25 && many.truncated === true, `${many.streams.length}/${many.streamCount}`);
+  check('UNIT', 'summarizeProbe tolerates empty/garbage ffprobe objects', JSON.stringify(summarizeProbe({}, 'm').streams) === '[]' && summarizeProbe({}, 'm').format.durationSec === null, '');
 
   const valid = [
     ['json_stats', { data: { a: 1 } }],
@@ -280,7 +363,11 @@ try {
   r = await runCall(base, 'py.script', 'regex_extract', { text: 'x'.repeat(12001), pattern: 'x' });
   check('REAL LOCAL', 'text over 12000 chars → 400 invalid_args', r.status === 400 && r.json?.error === 'invalid_args' && /12000/.test(r.json?.message || ''), `${r.status}`);
   r = await call(base, 'POST', '/v1/run', { body: JSON.stringify({ toolId: 'ffmpeg.probe', args: {} }) });
-  check('REAL LOCAL', 'unregistered job ffmpeg.probe (M2) → 404 unknown_tool', r.status === 404 && r.json?.error === 'unknown_tool', `${r.status} ${r.json?.error}`);
+  check('REAL LOCAL', 'ffmpeg.probe on a host without media sources → 400 invalid_args (not 404)', r.status === 400 && r.json?.error === 'invalid_args' && /no media sources/.test(r.json?.message || ''), `${r.status} ${r.json?.message}`);
+  r = await call(base, 'POST', '/v1/run', { body: JSON.stringify({ toolId: 'ffmpeg.transcode', args: { media: 'clip', preset: 'mp4-720p' } }) });
+  check('REAL LOCAL', 'ffmpeg.transcode on a host without media sources → 400 invalid_args', r.status === 400 && r.json?.error === 'invalid_args' && /no media sources/.test(r.json?.message || ''), `${r.status} ${r.json?.message}`);
+  r = await call(base, 'POST', '/v1/run', { body: JSON.stringify({ toolId: 'ffprobe.raw', args: {} }) });
+  check('REAL LOCAL', 'unregistered ffmpeg.* job id → 404 unknown_tool', r.status === 404 && r.json?.error === 'unknown_tool', `${r.status} ${r.json?.error}`);
   r = await call(base, 'POST', '/v1/run', { body: JSON.stringify({ toolId: 'http.fetch', args: {} }) });
   check('REAL LOCAL', 'Worker-side tool id sent to the host → 404 unknown_tool', r.status === 404 && r.json?.error === 'unknown_tool', `${r.status}`);
   r = await call(base, 'POST', '/v1/run', { body: JSON.stringify({ toolId: 'py.script', args: { script: 'json_stats', args: 'nope' } }) });
@@ -369,8 +456,159 @@ titleNow = '7. rate limit';
   check('REAL LOCAL', 'server refuses a secret shorter than 32 characters', shortSecret.code === 1, `exit=${shortSecret.code}`);
 }
 
+// ── 8. FFmpeg jobs — real ffmpeg/ffprobe against a throwaway local media server ──
+section('8. FFmpeg jobs — probe and registered transcode presets (REAL LOCAL)');
+titleNow = '8. ffmpeg jobs';
+let ffSrv = null;
+let mediaServer = null;
+let sampleDir = null;
+try {
+  sampleDir = await mkdtemp(path.join(tmpdir(), 'runner-media-test-'));
+  const clipPath = path.join(sampleDir, 'sample.mp4');
+  const tonePath = path.join(sampleDir, 'tone.mp3');
+  const mk1 = await runProcess({ cmd: 'ffmpeg', args: ['-y', '-hide_banner', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=10:duration=2', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=2', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '64k', '-shortest', clipPath], timeoutMs: 20000 });
+  const mk2 = await runProcess({ cmd: 'ffmpeg', args: ['-y', '-hide_banner', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=44100:duration=3', '-c:a', 'libmp3lame', '-b:a', '96k', tonePath], timeoutMs: 20000 });
+  check('REAL LOCAL', 'test fixture: generated a 2 s MP4 (testsrc + sine) and a 3 s MP3 locally', mk1.code === 0 && mk2.code === 0, `exit ${mk1.code}/${mk2.code}`);
+  const clipBytes = await readFile(clipPath);
+  const toneBytes = await readFile(tonePath);
+
+  let clipHits = 0;
+  mediaServer = createServer((req, res) => {
+    const sendBuf = (buf, type) => { res.writeHead(200, { 'content-type': type, 'content-length': String(buf.length) }); res.end(buf); };
+    if (req.url === '/sample.mp4') { clipHits++; sendBuf(clipBytes, 'video/mp4'); }
+    else if (req.url === '/tone.mp3') sendBuf(toneBytes, 'audio/mpeg');
+    else if (req.url === '/redir') { res.writeHead(302, { location: '/sample.mp4' }); res.end(); }
+    else { res.writeHead(404); res.end(); }
+  });
+  await new Promise((resolve, reject) => { mediaServer.once('error', reject); mediaServer.listen(0, '127.0.0.1', resolve); });
+  const mediaBase = `http://127.0.0.1:${mediaServer.address().port}`;
+  const allowText = `clip=${mediaBase}/sample.mp4,tone=${mediaBase}/tone.mp3,redir=${mediaBase}/redir,gone=${mediaBase}/missing.mp4,insecure=http://media.example/x.mp4`;
+  const allow = parseMediaAllow(allowText);
+  ffSrv = await startServer({ RUNNER_MEDIA_ALLOW: allowText });
+  const fbase = ffSrv.base;
+  const runMedia = (toolId, args) => call(fbase, 'POST', '/v1/run', { body: JSON.stringify({ toolId, args }) });
+
+  // media-less host behaviour is also covered here (manifest + errors)
+  const bare = await startServer({ RUNNER_MEDIA_ALLOW: '' });
+  try {
+    const bm = await call(bare.base, 'GET', '/v1/manifest');
+    check('REAL LOCAL', 'host with no RUNNER_MEDIA_ALLOW publishes only py.script', bm.status === 200 && bm.json?.tools?.length === 1 && bm.json.tools[0].id === 'py.script', bm.json?.tools?.map((t) => t.id).join(','));
+    const bt = await runCall(bare.base, 'ffmpeg.transcode', { media: 'clip', preset: 'mp4-720p' });
+    check('REAL LOCAL', 'ffmpeg.transcode on the media-less host → 400 invalid_args', bt.status === 400 && bt.json?.error === 'invalid_args' && /no media sources are configured/.test(bt.json?.message || ''), `${bt.status} ${bt.json?.message}`);
+  } finally {
+    bare.child.kill('SIGKILL');
+  }
+
+  let r = await call(fbase, 'GET', '/v1/manifest');
+  let mj = r.json;
+  check('REAL LOCAL', 'manifest lists py.script + ffmpeg.probe + ffmpeg.transcode with the 4 valid media ids', r.status === 200 && mj?.tools?.length === 3 && JSON.stringify(mj.tools[1]?.inputSchema?.properties?.media?.enum) === JSON.stringify(['clip', 'tone', 'redir', 'gone']), JSON.stringify(mj?.tools?.[1]?.inputSchema?.properties?.media?.enum));
+  check('REAL LOCAL', 'manifest never contains a media URL', !r.text.includes(mediaBase) && !r.text.includes('media.example') && !r.text.includes('sample.mp4'), '');
+  check('REAL LOCAL', 'startup log reports the ignored insecure entry without printing URLs', /ignored 1 invalid entry/.test(ffSrv.logs()) && /media sources allowlisted: 4/.test(ffSrv.logs()) && !ffSrv.logs().includes('media.example') && !ffSrv.logs().includes('/sample.mp4'), ffSrv.logs().split('\n').filter((l) => l.includes('media')).join(' | ').slice(0, 160));
+
+  // ── ffmpeg.probe ──
+  r = await runMedia('ffmpeg.probe', { media: 'clip' });
+  const p = r.json?.result;
+  const pv = p?.streams?.find((s) => s.codecType === 'video');
+  const pa = p?.streams?.find((s) => s.codecType === 'audio');
+  check('REAL LOCAL', 'ffmpeg.probe clip → 200, runtime runner-ffmpeg, media clip', r.status === 200 && r.json.ok === true && r.json.runtime === 'runner-ffmpeg' && r.json.toolId === 'ffmpeg.probe' && p?.media === 'clip', `${r.status} ${r.json?.error || ''}`);
+  check('REAL LOCAL', 'probe reports an MP4 container, duration ≈ 2 s, two streams', /mp4|mov/.test(p?.format?.formatName || '') && p?.format?.durationSec >= 1.9 && p?.format?.durationSec <= 2.3 && p?.streamCount === 2 && p?.truncated === false, JSON.stringify(p?.format));
+  check('REAL LOCAL', 'probe video stream is h264 160x120 at 10 fps', pv?.codecName === 'h264' && pv?.width === 160 && pv?.height === 120 && pv?.frameRate === '10/1', JSON.stringify(pv));
+  check('REAL LOCAL', 'probe audio stream is aac 44100 Hz mono', pa?.codecName === 'aac' && pa?.sampleRate === 44100 && pa?.channels === 1, JSON.stringify(pa));
+  check('REAL LOCAL', 'probe result never contains the media URL, file name or a scratch path', !/127\.0\.0\.1|https?:|sample\.mp4|runner-media|\/tmp|\/home/i.test(r.text), r.text.match(/127\.0\.0\.1|https?:|sample\.mp4|runner-media|\/tmp/)?.[0] || 'clean');
+
+  r = await runMedia('ffmpeg.probe', { media: 'tone' });
+  const tp = r.json?.result;
+  check('REAL LOCAL', 'ffmpeg.probe tone → 200, one mp3 audio stream, no video, ≈ 3 s', r.status === 200 && tp?.streamCount === 1 && tp?.streams?.[0]?.codecName === 'mp3' && tp?.streams?.[0]?.codecType === 'audio' && tp?.streams?.[0]?.sampleRate === 44100 && tp?.format?.durationSec >= 2.8 && tp?.format?.durationSec <= 3.4, JSON.stringify({ c: tp?.streams?.[0]?.codecName, sr: tp?.streams?.[0]?.sampleRate, dur: tp?.format?.durationSec, sc: tp?.streamCount }));
+
+  const hitsBefore = clipHits;
+  r = await runMedia('ffmpeg.probe', { media: 'redir' });
+  check('REAL LOCAL', 'ffmpeg.probe on a redirecting source → 502 runner_job_error', r.status === 502 && r.json?.error === 'runner_job_error' && r.json?.ok === false, `${r.status} ${r.json?.error}`);
+  await new Promise((res) => setTimeout(res, 150));
+  check('REAL LOCAL', 'the redirect was not followed (no extra request reached the target media)', clipHits === hitsBefore && hitsBefore >= 1, `target hits ${hitsBefore} → ${clipHits}`);
+  check('REAL LOCAL', 'redirect failure message leaks no URL, path or host name', !/127\.0\.0\.1|https?:|sample\.mp4|runner-media|\/tmp/i.test(r.json?.message || ''), r.json?.message);
+
+  r = await runMedia('ffmpeg.probe', { media: 'gone' });
+  check('REAL LOCAL', 'ffmpeg.probe on a 404 source → 502 runner_job_error with a generic message', r.status === 502 && r.json?.error === 'runner_job_error' && !/127\.0\.0\.1|missing\.mp4|https?:|runner-media|\/tmp/i.test(r.json?.message || ''), `${r.status} ${r.json?.message}`);
+
+  for (const [label, args, needle] of [
+    ['missing media', {}, 'Missing required field "media"'],
+    ['unknown media id', { media: 'other' }, 'must be one of: clip, tone, redir, gone'],
+    ['a URL sent as media', { media: `${mediaBase}/sample.mp4` }, 'must be one of: clip, tone, redir, gone'],
+    ['an extra argument', { media: 'clip', input: 'https://evil.example/x.mp4' }, 'Unknown argument "input"'],
+  ]) {
+    r = await runMedia('ffmpeg.probe', args);
+    check('REAL LOCAL', `ffmpeg.probe rejects ${label} → 400 invalid_args`, r.status === 400 && r.json?.error === 'invalid_args' && (r.json?.message || '').includes(needle), `${r.status} ${r.json?.message}`);
+  }
+
+  // ── ffmpeg.transcode ──
+  const probeOut = async (buf, ext) => {
+    const f = path.join(sampleDir, `out-${Math.random().toString(36).slice(2)}.${ext}`);
+    await writeFile(f, buf);
+    const res = await runProcess({ cmd: 'ffprobe', args: ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', f], timeoutMs: 10000 });
+    try { return JSON.parse(res.stdout); } catch { return null; }
+  };
+
+  r = await runMedia('ffmpeg.transcode', { media: 'clip', preset: 'mp4-720p' });
+  const mp4 = r.json?.result;
+  const mp4Buf = Buffer.from(mp4?.base64 || '', 'base64');
+  check('REAL LOCAL', 'ffmpeg.transcode clip/mp4-720p → 200, runtime runner-ffmpeg, mime video/mp4', r.status === 200 && r.json.ok === true && r.json.runtime === 'runner-ffmpeg' && r.json.toolId === 'ffmpeg.transcode' && mp4?.preset === 'mp4-720p' && mp4?.mime === 'video/mp4' && mp4?.media === 'clip', `${r.status} ${r.json?.error || ''}`);
+  check('REAL LOCAL', 'mp4 result: base64 decodes to the reported byte count, under the 160 KB cap and 256 KB cap', mp4Buf.length === mp4?.bytes && mp4Buf.length > 500 && mp4Buf.length <= MAX_MEDIA_OUTPUT_BYTES && r.text.length < 256 * 1024, `${mp4?.bytes} B, response ${r.text.length} chars`);
+  check('REAL LOCAL', 'mp4 output has an ISO-BMFF ftyp header', mp4Buf.subarray(4, 8).toString('latin1') === 'ftyp', mp4Buf.subarray(4, 12).toString('latin1'));
+  const mp4Info = await probeOut(mp4Buf, 'mp4');
+  const mv = mp4Info?.streams?.find((s) => s.codec_type === 'video');
+  const ma = mp4Info?.streams?.find((s) => s.codec_type === 'audio');
+  check('REAL LOCAL', 'the mp4 output really is H.264 scaled to fit 1280x720 (960x720, even dims) + AAC audio', mv?.codec_name === 'h264' && mv?.width === 960 && mv?.height === 720 && mv?.width % 2 === 0 && mv?.height % 2 === 0 && ma?.codec_name === 'aac', JSON.stringify(mv && { w: mv.width, h: mv.height, c: mv.codec_name }));
+  check('REAL LOCAL', 'transcode result metadata leaks no URL or path (base64 excluded)', !/127\.0\.0\.1|https?:|sample\.mp4|runner-media|\/tmp/i.test(JSON.stringify({ ...mp4, base64: '' })), '');
+
+  r = await runMedia('ffmpeg.transcode', { media: 'tone', preset: 'mp3-128k' });
+  const mp3 = r.json?.result;
+  const mp3Buf = Buffer.from(mp3?.base64 || '', 'base64');
+  check('REAL LOCAL', 'ffmpeg.transcode tone/mp3-128k → 200 audio/mpeg, base64 decodes to the reported bytes', r.status === 200 && mp3?.mime === 'audio/mpeg' && mp3?.preset === 'mp3-128k' && mp3Buf.length === mp3?.bytes && mp3Buf.length > 1000 && mp3Buf.length <= MAX_MEDIA_OUTPUT_BYTES, `${r.status} ${mp3?.bytes} B`);
+  check('REAL LOCAL', 'mp3 output starts with an ID3 tag or an MPEG audio frame', mp3Buf.subarray(0, 3).toString('latin1') === 'ID3' || mp3Buf[0] === 0xff, mp3Buf.subarray(0, 4).toString('hex'));
+  const mp3Info = await probeOut(mp3Buf, 'mp3');
+  const ms = mp3Info?.streams?.[0];
+  check('REAL LOCAL', 'the mp3 output really is mp3 audio, 44100 Hz, ~128 kbps, ≈ 3 s, single stream', ms?.codec_name === 'mp3' && Number(ms?.sample_rate) === 44100 && Number(mp3Info?.format?.bit_rate) >= 120000 && Number(mp3Info?.format?.bit_rate) <= 136000 && Number(mp3Info?.format?.duration) >= 2.8 && mp3Info?.streams?.length === 1, JSON.stringify({ c: ms?.codec_name, sr: ms?.sample_rate, br: mp3Info?.format?.bit_rate, d: mp3Info?.format?.duration }));
+
+  r = await runMedia('ffmpeg.transcode', { media: 'clip', preset: 'gif-480' });
+  const gif = r.json?.result;
+  const gifBuf = Buffer.from(gif?.base64 || '', 'base64');
+  check('REAL LOCAL', 'ffmpeg.transcode clip/gif-480 → 200 image/gif, base64 decodes to the reported bytes', r.status === 200 && gif?.mime === 'image/gif' && gif?.preset === 'gif-480' && gifBuf.length === gif?.bytes && gifBuf.length > 200 && gifBuf.length <= MAX_MEDIA_OUTPUT_BYTES, `${r.status} ${gif?.bytes} B`);
+  check('REAL LOCAL', 'gif output starts with the GIF89a signature', gifBuf.subarray(0, 6).toString('latin1') === 'GIF89a', gifBuf.subarray(0, 6).toString('latin1'));
+  const gifInfo = await probeOut(gifBuf, 'gif');
+  const gs = gifInfo?.streams?.[0];
+  check('REAL LOCAL', 'the gif output really is a 480x360 animated GIF (160x120 scaled 3x) with no audio', gs?.codec_name === 'gif' && gs?.width === 480 && gs?.height === 360 && gifInfo?.streams?.length === 1, JSON.stringify(gs && { c: gs.codec_name, w: gs.width, h: gs.height }));
+
+  for (const [label, args, needle] of [
+    ['missing preset', { media: 'clip' }, 'Missing required field "preset"'],
+    ['missing media', { preset: 'gif-480' }, 'Missing required field "media"'],
+    ['unknown preset', { media: 'clip', preset: 'mp4-4k' }, '"preset" must be one of: mp4-720p, mp3-128k, gif-480'],
+    ['unknown media id', { media: 'https://evil.example/x.mp4', preset: 'gif-480' }, 'must be one of: clip, tone, redir, gone'],
+    ['an extra filter argument', { media: 'clip', preset: 'gif-480', vf: 'scale=1:1' }, 'Unknown argument "vf"'],
+    ['a numeric preset', { media: 'clip', preset: 720 }, 'must be text'],
+  ]) {
+    r = await runMedia('ffmpeg.transcode', args);
+    check('REAL LOCAL', `ffmpeg.transcode rejects ${label} → 400 invalid_args`, r.status === 400 && r.json?.error === 'invalid_args' && (r.json?.message || '').includes(needle), `${r.status} ${r.json?.message}`);
+  }
+
+  // output cap enforced on a real transcode (290 KB source video + tiny 2 KB cap)
+  let capErr = null;
+  try { await runFfmpegTranscode({ media: 'clip', preset: 'mp4-720p' }, { mediaAllow: allow, outputCapBytes: 2000 }); } catch (e) { capErr = e; }
+  check('REAL LOCAL', 'transcode output over the cap → too_large 413 (real ffmpeg)', capErr?.code === 'too_large' && capErr?.status === 413 && /over the 1 KB limit/.test(capErr?.message || ''), `${capErr?.code} ${capErr?.message || 'accepted'}`);
+  check('REAL LOCAL', 'output-cap error message leaks no URL, path or host detail', !/127\.0\.0\.1|https?:|sample\.mp4|runner-media|\/tmp/i.test(capErr?.message || ''), capErr?.message || '');
+
+  // runJob() dispatch for FFmpeg jobs
+  const direct = await runJob(FFMPEG_PROBE_TOOL_ID, { media: 'tone' }, { mediaAllow: allow });
+  check('REAL LOCAL', 'runJob() dispatches ffmpeg.probe directly', direct.runtime === 'runner-ffmpeg' && direct.result?.media === 'tone' && direct.result?.streams?.[0]?.codecName === 'mp3', `${direct.runtime} ${direct.result?.streams?.[0]?.codecName}`);
+
+  check('REAL LOCAL', 'server log of job runs contains tool ids and timings only (no URLs or file names)', /run ok tool=ffmpeg\.probe/.test(ffSrv.logs()) && /run ok tool=ffmpeg\.transcode/.test(ffSrv.logs()) && /run error tool=ffmpeg\.probe code=runner_job_error/.test(ffSrv.logs()) && !ffSrv.logs().includes('/sample.mp4') && !ffSrv.logs().includes('/tone.mp3') && !ffSrv.logs().includes('/redir'), '');
+} finally {
+  if (ffSrv) ffSrv.child.kill('SIGKILL');
+  if (mediaServer) await new Promise((resolve) => mediaServer.close(() => resolve()));
+  if (sampleDir) { try { await rm(sampleDir, { recursive: true, force: true }); } catch {} }
+}
+
 // ── summary ────────────────────────────────────────────────────────────────
-console.log(`\n════ Phase 3B runner host tests (M0/M1): ${passed}/${passed + failed} passed (${realCount} real-local, ${unitCount} unit) ════`);
+console.log(`\n════ Phase 3B runner host tests (M0–M2): ${passed}/${passed + failed} passed (${realCount} real-local, ${unitCount} unit) ════`);
 if (failed) {
   console.log('FAILED:');
   for (const f of failedList) console.log('  - ' + f);
