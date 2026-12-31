@@ -1,5 +1,6 @@
 import { ROLES, makeAgents, buildAreas } from './data.js';
 import { normToolRegistry, normGrantMap, normToolLog, normToolPending, normQueue } from './tools.js';
+import { normModelLab, normModelAssignment } from './bench.js';
 
 const LS_KEY = 'ai-village-v1';
 const rand = (a, b) => a + Math.random() * (b - a);
@@ -37,6 +38,9 @@ function normAgents(list) {
       x: Number.isFinite(a.x) ? a.x : 50,
       y: Number.isFinite(a.y) ? a.y : 46,
       tools: normGrantMap(a.tools),
+      // Model Testing Centre: approved/pending gateway model assignment.
+      // null unless the user has saved one — existing assignments are never changed automatically.
+      modelAssignment: normModelAssignment(a.modelAssignment),
     });
   });
   return out;
@@ -81,6 +85,8 @@ function freshState() {
     // execution log, calls waiting for approval, and the local publish queue.
     toolRegistry: { overrides: {}, custom: [] },
     toolLog: [], toolPending: [], publishQueue: [],
+    // Model Testing Centre: benchmark runs (real and simulated) saved on this device.
+    modelLab: { runs: [] },
   };
 }
 
@@ -128,6 +134,8 @@ function loadState() {
     s.toolLog = normToolLog(s.toolLog);
     s.toolPending = normToolPending(s.toolPending);
     s.publishQueue = normQueue(s.publishQueue);
+    // Model Testing Centre: old saves get an empty history
+    s.modelLab = normModelLab(s.modelLab);
     return { ...freshState(), ...s, running: true, sleeping: false };
   } catch { return freshState(); }
 }
