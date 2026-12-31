@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ROLES, fmt, money } from './data.js';
 import { PROVIDERS, ROLE_PERSONAS, askAgent } from './brain.js';
 import { roleOf, brainReady, isDemo, firstName } from './store.js';
+import { AgentToolsPanel } from './tools-ui.jsx';
 
 function Stat({ label, value, sub, pulse }) {
   return <div className="stat"><span className="stat-label">{label}</span><span className={`stat-value ${pulse ? 'pulse' : ''}`}>{value}</span><span className="stat-sub">{sub}</span></div>;
@@ -75,7 +76,7 @@ function TownMap({ town, selectedId, selectedAreaId, onSelect, onSelectArea, onO
   );
 }
 
-function AgentDrawer({ agent, town, onClose, onRename, onSaveCfg, onRemove, onMoveArea }) {
+function AgentDrawer({ agent, town, onClose, onRename, onSaveCfg, onRemove, onMoveArea, onSetGrant }) {
   const r = roleOf(agent.roleId);
   const [name, setName] = React.useState(agent.name);
   React.useEffect(() => setName(agent.name), [agent.id, agent.name]);
@@ -114,6 +115,7 @@ function AgentDrawer({ agent, town, onClose, onRename, onSaveCfg, onRemove, onMo
           </section>
         )}
         <BrainPanel agent={agent} onSaveCfg={onSaveCfg} />
+        {onSetGrant && <AgentToolsPanel agent={agent} town={town} onSetGrant={onSetGrant} />}
         <label className="rename">
           Rename villager
           <span><input value={name} onChange={e => setName(e.target.value)} />
@@ -425,8 +427,7 @@ function AddAgentModal({ onClose, onAdd }) {
           {provider !== 'ollama' && provider !== 'demo' && (
             <label className="check"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} /> Remember key on this device (otherwise this tab only)</label>
           )}
-        </>)}
-        <button className="btn" type="submit">Move them into the village 🏡</button>
+        </>)}<button className="btn" type="submit">Move them into the village 🏡</button>
       </form>
     </div>
   );
