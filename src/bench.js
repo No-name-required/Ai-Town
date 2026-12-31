@@ -173,7 +173,10 @@ export async function runBenchmark({ provider = 'openrouter', model, callChat, o
     run.scores[test.id] = test.status === 'ok' ? test.score : 0;
     on({ run, testId: test.id, phase: 'done', test });
   }
-  function fail(test, err) {
+  function fail(test, res) {
+    // stepLocal/ask return { ok:false, error:{ code, message, status, retryAfter } };
+    // unwrap so rate limits, timeouts and provider messages are recorded accurately.
+    const err = res?.error || res || {};
     const code = err?.code || 'error';
     test.status = err?.aborted || code === 'cancelled' ? 'cancelled' : (code === 'rate_limited' || Number(err?.status) === 429) ? 'rate_limited' : (code === 'upstream_timeout' ? 'timeout' : 'error');
     test.error = err?.message || 'Call failed.';
