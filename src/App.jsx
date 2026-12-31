@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import './index.css';
 import { ROLES, TOPICS, SHIRT_QUOTES, makeAgents, buildAreas, fmt, money } from './data.js';
 import { PROVIDERS, ROLE_PERSONAS, askAgent, escapeHtml } from './brain.js';
-import { LS_KEY, rand, pick, roleOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout } from './store.js';
+import { LS_KEY, rand, pick, roleOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, placeNewAgent } from './store.js';
 import { Stat, TownMap, AgentDrawer, AreasPanel, AreaDrawer, HallModal, BrainPanel, AddAgentModal } from './components.jsx';
 import { ToolLibraryModal } from './tools-ui.jsx';
 import { ModelCentreModal } from './testing-ui.jsx';
@@ -872,29 +872,16 @@ function Village() {
       )}
       {showAdd && (
         <AddAgentModal
+          areas={town.areas}
           onClose={() => setShowAdd(false)}
           onAdd={(agent) => {
-            setTown(t => {
-              // join the smallest area (2–3 houses), or start a new tiny area if all are full
-              let areas = (t.areas || []).map(ar => ({ ...ar, memberIds: [...(ar.memberIds || [])] }));
-              let target = areas.filter(ar => ar.memberIds.length < 3).sort((x, y) => x.memberIds.length - y.memberIds.length)[0];
-              if (!target) {
-                target = { id: `area-${Date.now()}`, name: 'New Lane', task: `${roleOf(agent.roleId).name} work`, memberIds: [], leaderId: agent.id, note: '', reports: [], lastReportAt: null };
-                areas = [...areas, target];
-              }
-              target.memberIds.push(agent.id);
-              if (!target.leaderId || !target.memberIds.includes(target.leaderId)) target.leaderId = target.memberIds[0];
-              const withAgent = [...t.agents, { ...agent, areaId: target.id }];
-              const laid = layout(withAgent.map(a => ({ ...a })), areas);
-              const byId = new Map(laid.map(a => [a.id, a]));
-              const agents = withAgent.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y } : a; });
-              const feed = [...t.feed];
-              feed.unshift(pushFeed(`Day ${t.day} · ${t.hour}:00`, `🏡 <b>${escapeHtml(agent.name)}</b> moved into ${roleOf(agent.roleId).name} · ${escapeHtml(target.name)}${agent.live ? ' — powered by a live AI model 🤖' : ' (simulated villager — connect a model anytime from their house)'}.`, 'live'));
-              return { ...t, agents, areas, feed: feed.slice(0, 60) };
-            });
+            // placeNewAgent honours the area picked in the modal (any existing
+            // area, a new lane, or auto = smallest area / new lane)
+            setTown(t => placeNewAgent(t, agent));
             setShowAdd(false);
             setSelectedId(agent.id);
-            say(`${agent.name} moved into the village!`);
+            const target = agent.areaId && agent.areaId !== 'new' ? (town.areas || []).find(ar => ar.id === agent.areaId) : null;
+            say(`${agent.name} moved into the village${target ? ` — ${target.name}` : agent.areaId === 'new' ? ' — a new lane' : ''}!`);
           }}
         />
       )}
