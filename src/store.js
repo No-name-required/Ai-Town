@@ -1,4 +1,5 @@
 import { ROLES, makeAgents, buildAreas } from './data.js';
+import { normToolRegistry, normGrantMap, normToolLog, normToolPending, normQueue } from './tools.js';
 
 const LS_KEY = 'ai-village-v1';
 const rand = (a, b) => a + Math.random() * (b - a);
@@ -35,6 +36,7 @@ function normAgents(list) {
       mood: Number.isFinite(a.mood) ? Math.max(0, Math.min(100, a.mood)) : 70,
       x: Number.isFinite(a.x) ? a.x : 50,
       y: Number.isFinite(a.y) ? a.y : 46,
+      tools: normGrantMap(a.tools),
     });
   });
   return out;
@@ -75,6 +77,10 @@ function freshState() {
     agents, areas, feed: [], shirtsList: [], ledger: [], xfers: [],
     townName: 'Pixelton',
     brainLog: [],
+    // Shared tool library (Phase 1): custom tool defs + overrides, per-call
+    // execution log, calls waiting for approval, and the local publish queue.
+    toolRegistry: { overrides: {}, custom: [] },
+    toolLog: [], toolPending: [], publishQueue: [],
   };
 }
 
@@ -117,6 +123,11 @@ function loadState() {
     s.xfers = Array.isArray(s.xfers) ? s.xfers.filter(x => x && x.from) : [];
     s.shirtsList = Array.isArray(s.shirtsList) ? s.shirtsList.filter(x => x && x.quote) : [];
     s.ledger = Array.isArray(s.ledger) ? s.ledger.filter(x => x && x.text) : [];
+    // Shared tool library: old saves simply get an empty registry, log and queue
+    s.toolRegistry = normToolRegistry(s.toolRegistry);
+    s.toolLog = normToolLog(s.toolLog);
+    s.toolPending = normToolPending(s.toolPending);
+    s.publishQueue = normQueue(s.publishQueue);
     return { ...freshState(), ...s, running: true, sleeping: false };
   } catch { return freshState(); }
 }
