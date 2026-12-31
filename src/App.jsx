@@ -535,6 +535,49 @@ function Village() {
     say('Areas reshuffled — new neighbours, new tasks.');
   }
 
+  // ── delete a house (agent) or an area — always confirmed first ─────────────
+  // Deleting a house removes that villager and frees their slot; deleting an
+  // area removes the area together with its houses. Nothing else is touched.
+  function deleteAgentById(agentId) {
+    const t = townRef.current;
+    const agent = (t.agents || []).find(a => a.id === agentId);
+    if (!agent) return;
+    if (!window.confirm(`Delete ${agent.name}’s house? They move out of the village.`)) return;
+    setTown(prev => {
+      const agentsRaw = prev.agents.filter(a => a.id !== agentId);
+      const areas = (prev.areas || []).map(ar => {
+        const memberIds = (ar.memberIds || []).filter(id => id !== agentId);
+        return { ...ar, memberIds, leaderId: memberIds.includes(ar.leaderId) ? ar.leaderId : (memberIds[0] || null) };
+      }).filter(ar => ar.memberIds.length);
+      agentsRaw.forEach(a => { if (!areas.some(ar => ar.memberIds.includes(a.id)) && areas.length) areas[areas.length - 1].memberIds.push(a.id); });
+      const laid = layout(agentsRaw.map(a => ({ ...a, areaId: (areas.find(ar => ar.memberIds.includes(a.id)) || {}).id })), areas);
+      return { ...prev, agents: laid, areas: areas.map(ar => ({ ...ar, cx: laid.find(a => a.id === ar.memberIds[0])?.x, cy: laid.find(a => a.id === ar.memberIds[0])?.y })) };
+    });
+    setSelectedId(prev => (prev === agentId ? null : prev));
+    say(`🗑 ${agent.name}’s house was deleted — they moved out of the village.`);
+  }
+
+  function deleteAreaById(areaId) {
+    const t = townRef.current;
+    const area = (t.areas || []).find(a => a.id === areaId);
+    if (!area) return;
+    const memberIds = area.memberIds || [];
+    if (!window.confirm(`Delete the area “${area.name}” and its ${memberIds.length} house${memberIds.length === 1 ? '' : 's'}? This cannot be undone.`)) return;
+    setTown(prev => {
+      const gone = new Set(memberIds);
+      prev.agents.forEach(a => { if (a.areaId === areaId) gone.add(a.id); });
+      const areas = (prev.areas || []).filter(ar => ar.id !== areaId);
+      const agentsRaw = prev.agents.filter(a => !gone.has(a.id));
+      const laid = layout(agentsRaw.map(a => ({ ...a })), areas);
+      const byId = new Map(laid.map(a => [a.id, a]));
+      const agents = agentsRaw.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y, areaId: p.areaId } : a; });
+      return { ...prev, agents, areas };
+    });
+    setSelectedAreaId(prev => (prev === areaId ? null : prev));
+    setSelectedId(prev => (memberIds.includes(prev) ? null : prev));
+    say(`🗑 Area “${area.name}” was deleted.`);
+  }
+
   // ── shared tool library actions (Phase 1: manual runs through the gate) ───
   // Every call — allowed, refused, failed or waiting for approval — goes
   // through checkToolCall() and lands in town.toolLog.
@@ -704,7 +747,7 @@ function Village() {
           <div className="legend">
             {ROLES.map(r => <span key={r.id}><i style={{ background: r.roof }} />{r.name}</span>)}
           </div>
-          <AreasPanel town={town} selectedAreaId={selectedAreaId} onSelectArea={setSelectedAreaId} onSelectAgent={setSelectedId} onSetTask={setAreaTask} onSetLeader={setAreaLeader} onSetName={setAreaName} onReport={reportArea} reporting={reporting} onShuffle={shuffleAreas} />
+          <AreasPanel town={town} selectedAreaId={selectedAreaId} onSelectArea={setSelectedAreaId} onSelectAgent={setSelectedId} onSetTask={setAreaTask} onSetLeader={setAreaLeader} onSetName={setAreaName} onReport={reportArea} reporting={reporting} onShuffle={shuffleAreas} onDeleteArea={deleteAreaById} />
         </section>
 
         <aside className="side">
@@ -750,12 +793,15 @@ function Village() {
           <div className="panel-head"><h2>🧑‍🤝‍🧑 Villagers ({town.agents.length})</h2></div>
           <div className="agent-list">
             {town.agents.map(a => (
-              <button key={a.id} className={`agent-chip ${selectedId === a.id ? 'on' : ''}`} onClick={() => setSelectedId(a.id)}>
-                <span className={`dot dot-${a.status}`} />
-                <span className="chip-name">{a.name}{a.live ? ' 🤖' : ''}</span>
-                <span className="chip-role" style={{ color: roleOf(a.roleId).roof }}>{roleOf(a.roleId).name}</span>
-                <span className="chip-task">{a.currentTask || '—'}</span>
-              </button>
+              <div key={a.id} style={{ display: 'flex', gap: 6, alignItems: 'stretch', minWidth: 0 }}>
+                <button className={`agent-chip ${selectedId === a.id ? 'on' : ''}`} style={{ flex: 1, minWidth: 0 }} onClick={() => setSelectedId(a.id)}>
+                  <span className={`dot dot-${a.status}`} />
+                  <span className="chip-name">{a.name}{a.live ? ' 🤖' : ''}</span>
+                  <span className="chip-role" style={{ color: roleOf(a.roleId).roof }}>{roleOf(a.roleId).name}</span>
+                  <span className="chip-task">{a.currentTask || '—'}</span>
+                </button>
+                <button type="button" className="btn ghost small danger" title={`Delete ${a.name}’s house`} aria-label={`Delete ${a.name}’s house`} data-delete-agent={a.id} onClick={() => deleteAgentById(a.id)} style={{ flex: '0 0 auto' }}>🗑</button>
+              </div>
             ))}
           </div>
         </div>
@@ -786,7 +832,7 @@ function Village() {
       {selectedArea && (
         <AreaDrawer area={selectedArea} town={town} onClose={() => setSelectedAreaId(null)}
           onSelectAgent={(id) => { setSelectedAreaId(null); setSelectedId(id); }}
-          onSetTask={setAreaTask} onSetLeader={setAreaLeader} onSetName={setAreaName} onReport={reportArea} reporting={reporting} />
+          onSetTask={setAreaTask} onSetLeader={setAreaLeader} onSetName={setAreaName} onReport={reportArea} reporting={reporting} onDeleteArea={deleteAreaById} />
       )}
 
       {showHall && (
@@ -821,16 +867,7 @@ function Village() {
             const byId = new Map(laid.map(a => [a.id, a]));
             return { ...t, areas, agents: agents.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y } : a; }) };
           })}
-          onRemove={() => { setTown(t => {
-            const agentsRaw = t.agents.filter(a => a.id !== selected.id);
-            const areas = (t.areas || []).map(ar => {
-              const memberIds = (ar.memberIds || []).filter(id => id !== selected.id);
-              return { ...ar, memberIds, leaderId: memberIds.includes(ar.leaderId) ? ar.leaderId : (memberIds[0] || null) };
-            }).filter(ar => ar.memberIds.length);
-            agentsRaw.forEach(a => { if (!areas.some(ar => ar.memberIds.includes(a.id)) && areas.length) areas[areas.length - 1].memberIds.push(a.id); });
-            const agents = layout(agentsRaw.map(a => ({ ...a, areaId: (areas.find(ar => ar.memberIds.includes(a.id)) || {}).id })), areas);
-            return { ...t, agents, areas: areas.map(ar => ({ ...ar, cx: agents.find(a => a.id === ar.memberIds[0])?.x, cy: agents.find(a => a.id === ar.memberIds[0])?.y })) };
-          }); setSelectedId(null); say(`${selected.name} moved out of the village.`); }}
+          onRemove={() => deleteAgentById(selected.id)}
         />
       )}
       {showAdd && (
