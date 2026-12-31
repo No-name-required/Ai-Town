@@ -45,7 +45,7 @@ function AgentToolsPanel({ agent, town, onSetGrant }) {
           );
         })}
       </div>
-      <p className="muted small">Models can request these tools during agent runs (each call still goes through the permission mode above), and you can test any granted tool from the 🧰 Tool Library. 🟢 Browser-JS tools run in this page; 🌐 HTTP and 🔌 MCP tools run server-side in the Worker’s tool runner when it offers them; 🐍 Python/FFmpeg need a separate runner host that is not connected yet.</p>
+      <p className="muted small">Models can request these tools during agent runs (each call still goes through the permission mode above), and you can test any granted tool from the 🧰 Tool Library. 🟢 Browser-JS tools run in this page; 🌐 HTTP and 🔌 MCP tools run server-side in the Worker’s tool runner when it offers them; 🐍 Python and 🎬 FFmpeg tools run on a separate runner host (fixed scripts and presets only) when the Worker is connected to one.</p>
     </section>
   );
 }
@@ -69,7 +69,7 @@ function ToolLibraryModal({ town, onClose, onOverride, onUpsertTool, onRemoveToo
       <section className="modal tool-modal" onClick={e => e.stopPropagation()} aria-label="Tool Library">
         <button type="button" className="close" onClick={onClose} aria-label="Close">✕</button>
         <h3>🧰 Tool Library</h3>
-        <p className="muted small">Shared tools that live outside any AI model: add, remove and configure them here, assign them to agents, and check every call in the log. 🟢 Browser-JS tools run right here in the page. 🌐 Runner HTTP (allowlisted URLs) and 🔌 MCP tools run server-side in the village Worker’s tool runner — available once the Worker is configured for them. 🐍 Python/FFmpeg tools need a separate runner host, which is not connected yet.</p>
+        <p className="muted small">Shared tools that live outside any AI model: add, remove and configure them here, assign them to agents, and check every call in the log. 🟢 Browser-JS tools run right here in the page. 🌐 Runner HTTP (allowlisted URLs) and 🔌 MCP tools run server-side in the village Worker’s tool runner — available once the Worker is configured for them. 🐍 Python (fixed scripts) and 🎬 FFmpeg (allowlisted media, fixed presets) tools run on a separate runner host — available once the Worker is connected to it (RUNNER_HOST_URL + RUNNER_HOST_SECRET).</p>
         <nav className="tool-tabs" role="tablist">
           {tabs.map(([id, label]) => (
             <button key={id} type="button" role="tab" data-tool-tab={id} className={tab === id ? 'on' : ''} onClick={() => setTab(id)}>{label}</button>
@@ -151,8 +151,12 @@ function ToolsTab({ town, tools: toolsProp, onOverride, onUpsertTool, onRemoveTo
       <p className="muted small runner-status" data-runner-status>
         {runnerInfo?.connected
           ? <>🔌 Tool runner: <b>online</b> · 🌐 HTTP allowlist: {runnerInfo.httpHosts} host{runnerInfo.httpHosts === 1 ? '' : 's'}{runnerInfo.httpHosts ? '' : ' (not configured — set RUNNER_HTTP_ALLOW on the Worker)'} · 🔌 MCP servers: {runnerInfo.mcpServers} · {runnerTools.length} runner tool{runnerTools.length === 1 ? '' : 's'} offered right now</>
-          : <>🔌 Tool runner: <b>offline</b> — the Worker’s tool catalog did not answer, so 🌐 HTTP and 🔌 MCP tools are unavailable right now. 🟢 Browser-JS tools still work.</>}
-        {' '}· 🐍 Python/FFmpeg: runner required, not yet available
+          : <>🔌 Tool runner: <b>offline</b> — the Worker’s tool catalog did not answer, so server-side tools (🌐 HTTP, 🔌 MCP, 🐍 Python, 🎬 FFmpeg) are unavailable right now. 🟢 Browser-JS tools still work.</>}
+        {' '}· {runnerInfo?.runnerHostConfigured
+          ? (runnerInfo.runnerHostOnline
+            ? <>🐍 Python/FFmpeg host: <b>online</b> · {runnerInfo.runnerHostTools} tool{runnerInfo.runnerHostTools === 1 ? '' : 's'} offered right now</>
+            : <>🐍 Python/FFmpeg host: <b>offline</b> — it is configured but did not answer the manifest request, so Python/FFmpeg tools are unavailable right now.</>)
+          : <>🐍 Python/FFmpeg: not connected — set RUNNER_HOST_URL + RUNNER_HOST_SECRET on the Worker</>}
       </p>
       {tryTool && (
         <div className="tool-try" data-tool-try>
