@@ -4,6 +4,11 @@ import { ROLES, TOPICS, SHIRT_QUOTES, makeAgents, buildAreas, fmt, money } from 
 import { PROVIDERS, ROLE_PERSONAS, askAgent, escapeHtml } from './brain.js';
 import { LS_KEY, rand, pick, roleOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout } from './store.js';
 import { Stat, TownMap, AgentDrawer, AreasPanel, AreaDrawer, HallModal, BrainPanel, AddAgentModal } from './components.jsx';
+import { ToolLibraryModal } from './tools-ui.jsx';
+import {
+  checkToolCall, executeToolCall, makeLogEntry, previewResult, appendToolLog, addPendingCall, removePendingCall,
+  setToolOverride, upsertCustomTool, removeCustomTool, setAgentGrant, appendDraft, importToolPack,
+} from './tools.js';
 
 // Top-level guard: if anything in the village throws while rendering, show a
 // friendly recovery screen (reload / start a fresh town) instead of a blank page.
@@ -63,6 +68,7 @@ function Village() {
   const [reporting, setReporting] = useState(() => new Set());
   const [toast, setToast] = useState('');
   const [showAdd, setShowAdd] = useState(false);
+  const [showTools, setShowTools] = useState(false);
   const liveBusy = React.useRef(new Set());
   const townRef = React.useRef(town);
   townRef.current = town;
@@ -524,6 +530,96 @@ function Village() {
     say('Areas reshuffled — new neighbours, new tasks.');
   }
 
+  // ── shared tool library actions (Phase 1: manual runs through the gate) ───
+  // Every call — allowed, refused, failed or waiting for approval — goes
+  // through checkToolCall() and lands in town.toolLog.
+  async function runToolCall({ agentId, toolId, args, approved = false }) {
+    const t = townRef.current;
+    const stamp = `Day ${t.day} · ${t.hour}:00`;
+    const gate = checkToolCall(t, { agentId, toolId, args, approved });
+    const base = {
+      agentId: gate.agent?.id || agentId || '', agentName: gate.agent?.name || 'Unknown agent',
+      toolId, toolName: gate.tool?.name || toolId, runtime: gate.tool?.runtime || 'browser-js',
+      args: args || {}, stamp,
+    };
+    if (gate.decision === 'deny') {
+      const entry = makeLogEntry({ ...base, status: 'denied', error: gate.reason, mode: gate.mode });
+      setTown(prev => appendToolLog(prev, entry));
+      return { status: 'denied', message: gate.reason };
+    }
+    if (gate.decision === 'pending') {
+      const p = { id: `pend-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, at: Date.now(), stamp, agentId: base.agentId, agentName: base.agentName, toolId, toolName: base.toolName, args: base.args };
+      setTown(prev => addPendingCall(prev, p));
+      return { status: 'pending', message: gate.reason };
+    }
+    const helpers = {
+      queueDraft: async (draft) => {
+        const id = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        setTown(prev => appendDraft(prev, { id, ...draft, at: Date.now(), stamp, by: base.agentName }));
+        return { id, queueLength: (townRef.current.publishQueue || []).length + 1 };
+      },
+      now: () => new Date().toISOString(),
+    };
+    try {
+      const { result, ms } = await executeToolCall(gate.tool, args || {}, helpers);
+      const entry = makeLogEntry({ ...base, status: 'ok', ms, result, mode: gate.mode, approvedBy: approved ? 'you' : null });
+      setTown(prev => appendToolLog(prev, entry));
+      return { status: 'ok', message: 'Ran successfully.', ms, resultPreview: previewResult(result) };
+    } catch (e) {
+      const timedOut = /timed out/i.test(String(e?.message || ''));
+      const msg = e?.message || String(e);
+      const entry = makeLogEntry({ ...base, status: timedOut ? 'timeout' : 'error', error: msg, mode: gate.mode, approvedBy: approved ? 'you' : null });
+      setTown(prev => appendToolLog(prev, entry));
+      return { status: timedOut ? 'timeout' : 'error', message: msg };
+    }
+  }
+
+  async function handleRunTool({ agentId, toolId, args }) {
+    const res = await runToolCall({ agentId, toolId, args });
+    if (res.status === 'pending') say('🔔 Approval needed — open the Tool Library → Approvals.');
+    if (res.status === 'ok') say('✅ Tool ran — see the result and the log.');
+    return res;
+  }
+
+  async function approvePending(p) {
+    setTown(prev => removePendingCall(prev, p.id));
+    const res = await runToolCall({ agentId: p.agentId, toolId: p.toolId, args: p.args, approved: true });
+    say(res.status === 'ok' ? `✅ ${p.agentName} used ${p.toolName}.` : `⚠️ ${p.toolName}: ${res.message}`);
+    return res;
+  }
+
+  function denyPending(p) {
+    const entry = makeLogEntry({ agentId: p.agentId, agentName: p.agentName, toolId: p.toolId, toolName: p.toolName, args: p.args, status: 'denied', error: 'Denied by you.', stamp: p.stamp });
+    setTown(prev => appendToolLog(removePendingCall(prev, p.id), entry));
+    say(`🚫 Denied ${p.agentName}'s call to ${p.toolName}.`);
+    return { status: 'denied', message: 'Denied by you.' };
+  }
+
+  function handleUpsertTool(def) {
+    try {
+      upsertCustomTool(townRef.current, def); // validate against the latest snapshot first
+      setTown(prev => upsertCustomTool(prev, def));
+      say(`🧩 Tool “${def.name || def.id}” saved.`);
+      return { ok: true };
+    } catch (e) { return { ok: false, error: e?.message || String(e) }; }
+  }
+
+  function handleRemoveTool(id) {
+    setTown(prev => removeCustomTool(prev, id));
+    say('🗑️ Custom tool removed — agents lost access to it.');
+    return { ok: true };
+  }
+
+  function handleImportPack(raw) {
+    let parsed = raw;
+    try { if (typeof raw === 'string') parsed = JSON.parse(raw); } catch { return { ok: false, error: 'That file is not valid JSON.' }; }
+    const res = importToolPack(townRef.current, parsed);
+    if (!res.ok) return res;
+    setTown(prev => { const r = importToolPack(prev, parsed); return r.ok ? r.town : prev; });
+    say('📦 Tool pack imported.');
+    return { ok: true, summary: res.summary };
+  }
+
   const tokenPct = Math.max(0, Math.min(100, (town.tokensLeft / town.tokenBudget) * 100));
   const goalPct = Math.min(100, (town.revenue / Math.max(town.goal, 1)) * 100);
 
@@ -541,6 +637,7 @@ function Village() {
         <div className="top-actions">
           <button className="btn" onClick={() => setShowAdd(true)}>＋ Add your own AI agent</button>
           <button className="btn gold" data-open-hall onClick={() => setShowHall(true)}>🏛️ Town Hall {stats.reports ? `(${stats.reports})` : ''}</button>
+          <button className="btn" data-open-tools onClick={() => setShowTools(true)}>🧰 Tool Library{(town.toolPending || []).length ? ` (${town.toolPending.length} 🔔)` : ''}</button>
           <button className="btn ghost" onClick={() => setTown(t => ({ ...t, running: !t.running }))}>{town.running ? '⏸ Pause' : '▶ Run'}</button>
           {town.sleeping && <button className="btn" onClick={wakeNow}>☀️ Wake town</button>}
           <button className="btn ghost" onClick={resetTown}>↺ New town</button>
@@ -670,6 +767,7 @@ function Village() {
         <AgentDrawer agent={selected} town={town} onClose={() => setSelectedId(null)}
           onRename={(name) => setTown(t => ({ ...t, agents: t.agents.map(a => a.id === selected.id ? { ...a, name } : a) }))}
           onSaveCfg={(cfg, live) => setTown(t => ({ ...t, agents: t.agents.map(a => a.id === selected.id ? { ...a, cfg, live, lastOutput: live ? 'Connected — asking the model…' : a.lastOutput } : a) }))}
+          onSetGrant={(toolId, grant) => setTown(t => setAgentGrant(t, selected.id, toolId, grant))}
           onMoveArea={(areaId) => setTown(t => {
             const current = (t.areas || []).find(ar => (ar.memberIds || []).includes(selected.id));
             if (current && current.id === areaId) return t;
@@ -730,7 +828,23 @@ function Village() {
           }}
         />
       )}
+      {showTools && (
+        <ToolLibraryModal town={town} onClose={() => setShowTools(false)}
+          onOverride={(id, patch) => setTown(t => setToolOverride(t, id, patch))}
+          onUpsertTool={handleUpsertTool}
+          onRemoveTool={handleRemoveTool}
+          onSetGrant={(agentId, toolId, grant) => setTown(t => setAgentGrant(t, agentId, toolId, grant))}
+          onRunTool={handleRunTool}
+          onApprove={approvePending}
+          onDeny={denyPending}
+          onImportPack={handleImportPack}
+          onClearLog={() => setTown(t => ({ ...t, toolLog: [] }))}
+          onClearQueue={() => setTown(t => ({ ...t, publishQueue: [] }))}
+          onRemoveDraft={(id) => setTown(t => ({ ...t, publishQueue: (t.publishQueue || []).filter(d => d.id !== id) }))}
+        />
+      )}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
 }
+
