@@ -1,4 +1,4 @@
-// Registered runner jobs (Phase 3B, M0/M1). Fixed catalogue — agents never send code, paths,
+// Registered runner jobs (Phase 3B, M0/M1/M2). Fixed catalogue — agents never send code, paths,
 // shell commands or URLs; they pick a registered script id plus JSON arguments.
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,9 +6,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runProcess, MAX_STDOUT_BYTES } from './process.mjs';
 import { RunnerHostError } from './errors.mjs';
+import {
+  FFMPEG_PROBE_TOOL_ID,
+  FFMPEG_TRANSCODE_TOOL_ID,
+  ffmpegManifests,
+  parseMediaAllow,
+  runFfmpegProbe,
+  runFfmpegTranscode,
+} from './media.mjs';
 
 export const SERVICE = 'pixelton-runner';
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 export const PY_SCRIPT_TOOL_ID = 'py.script';
 export const JOB_TIMEOUT_MS = 20000;
 
@@ -60,9 +68,12 @@ export function pyScriptManifest() {
 }
 
 // What GET /v1/manifest returns. `tools` are ready-to-use catalog manifests (same shape as
-// Phase 3A runner tools), so the Worker only has to pass them through.
-export function manifest() {
-  return { ok: true, service: SERVICE, version: VERSION, tools: [pyScriptManifest()] };
+// Phase 3A runner tools), so the Worker only has to pass them through. FFmpeg tools appear only
+// when the host has at least one allowlisted media source (RUNNER_MEDIA_ALLOW).
+export function manifest(opts = {}) {
+  const allow = opts.mediaAllow || parseMediaAllow(process.env.RUNNER_MEDIA_ALLOW || '');
+  const mediaIds = [...allow.entries.keys()];
+  return { ok: true, service: SERVICE, version: VERSION, tools: [pyScriptManifest(), ...ffmpegManifests(mediaIds)] };
 }
 
 function validateValue(key, value, spec, errors) {
@@ -158,6 +169,14 @@ export async function runJob(toolId, args, opts = {}) {
     const inner = args.args === undefined ? {} : args.args;
     if (inner === null || typeof inner !== 'object' || Array.isArray(inner)) throw new RunnerHostError('invalid_args', '"args" must be a JSON object.', 400);
     return runPythonJob(script, inner, opts);
+  }
+  if (id === FFMPEG_PROBE_TOOL_ID) {
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new RunnerHostError('invalid_args', '"args" must be a JSON object like { "media": "clip" }.', 400);
+    return runFfmpegProbe(args, opts);
+  }
+  if (id === FFMPEG_TRANSCODE_TOOL_ID) {
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new RunnerHostError('invalid_args', '"args" must be a JSON object like { "media": "clip", "preset": "mp3-128k" }.', 400);
+    return runFfmpegTranscode(args, opts);
   }
   throw new RunnerHostError('unknown_tool', `No runner job handles "${id.slice(0, 64)}".`, 404);
 }
