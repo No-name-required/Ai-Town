@@ -1,6 +1,9 @@
 // Builds docs/ (the published output served by the Cloudflare Worker and Netlify).
 // Runs the normal Vite build, then packs the JS bundle into gzip+base64 parts
-// (bundle-00.b64 …) that docs/loader.js reassembles — the existing scheme.
+// written to docs/v2/bundle-00.b64 …; docs/loader.js reassembles them from
+// ./v2/. Parts are staged under v2/ so a new build can be uploaded next to the
+// live one and docs/loader.js is switched only once every part is in place
+// (never point the production loader at an incomplete bundle).
 //
 //   node scripts/build-docs.mjs
 //
@@ -28,13 +31,20 @@ const b64 = gz.toString('base64');
 const parts = [];
 for (let i = 0; i < b64.length; i += PART) parts.push(b64.slice(i, i + PART));
 
+const v2 = path.join(out, 'v2');
 fs.mkdirSync(path.join(out, 'assets'), { recursive: true });
+fs.mkdirSync(v2, { recursive: true });
 // clear old hashed assets + bundles so nothing stale is left behind
 for (const f of fs.readdirSync(path.join(out, 'assets'))) {
   if (/^index-.*\.(js|css)$/.test(f)) fs.rmSync(path.join(out, 'assets', f));
 }
+// legacy top-level parts (pre-v2) are no longer used by the loader — remove them
 for (const f of fs.readdirSync(out)) {
   if (/^bundle-\d+\.b64$/.test(f)) fs.rmSync(path.join(out, f));
+}
+// previous v2 parts are replaced by this build
+for (const f of fs.readdirSync(v2)) {
+  if (/^bundle-\d+\.b64$/.test(f)) fs.rmSync(path.join(v2, f));
 }
 
 fs.writeFileSync(path.join(out, 'assets', cssFile), fs.readFileSync(path.join(assetsDir, cssFile)));
@@ -42,7 +52,7 @@ const names = [];
 parts.forEach((p, i) => {
   const n = String(i).padStart(2, '0');
   names.push(n);
-  fs.writeFileSync(path.join(out, `bundle-${n}.b64`), p);
+  fs.writeFileSync(path.join(v2, `bundle-${n}.b64`), p);
 });
 
 fs.writeFileSync(path.join(out, 'index.html'), `<!DOCTYPE html>
@@ -67,7 +77,7 @@ fs.writeFileSync(path.join(out, 'loader.js'), `// Loads the compressed village b
   const parts = ${JSON.stringify(names)};
   let b64 = '';
   for (const part of parts) {
-    const res = await fetch(\`./bundle-\${part}.b64\`);
+    const res = await fetch(\`./v2/bundle-\${part}.b64\`);
     if (!res.ok) throw new Error(\`Could not load bundle-\${part}.b64 (\${res.status})\`);
     b64 += (await res.text()).replace(/\\s+/g, '');
   }
@@ -91,4 +101,4 @@ fs.writeFileSync(path.join(out, 'loader.js'), `// Loads the compressed village b
 `);
 if (!fs.existsSync(path.join(out, '.nojekyll'))) fs.writeFileSync(path.join(out, '.nojekyll'), '');
 
-console.log(`docs/ built: JS ${js.length} B → gzip ${gz.length} B → base64 ${b64.length} chars → ${parts.length} parts (${names.join(', ')}); CSS ${cssFile} (${fs.statSync(path.join(out, 'assets', cssFile)).size} B)`);
+console.log(`docs/ built: JS ${js.length} B → gzip ${gz.length} B → base64 ${b64.length} chars → ${parts.length} parts in docs/v2/ (${names.join(', ')}); loader points at ./v2/bundle-; CSS ${cssFile} (${fs.statSync(path.join(out, 'assets', cssFile)).size} B)`);
