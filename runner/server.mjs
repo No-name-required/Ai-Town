@@ -146,7 +146,9 @@ if (isMain) {
     console.error(`[runner] RUNNER_HOST_SECRET must be set to at least ${MIN_SECRET_LENGTH} characters. Generate one with: openssl rand -hex 32`);
     process.exit(1);
   }
-  const port = Number.isFinite(Number(process.env.RUNNER_HOST_PORT)) ? Number(process.env.RUNNER_HOST_PORT) : 8788;
+  // RUNNER_HOST_PORT wins; then Render's PORT (default 10000 on Render); then 8788.
+  const port = Number.isFinite(Number(process.env.RUNNER_HOST_PORT)) ? Number(process.env.RUNNER_HOST_PORT)
+    : Number.isFinite(Number(process.env.PORT)) ? Number(process.env.PORT) : 8788;
   const bind = process.env.RUNNER_HOST_BIND || '127.0.0.1';
   const jobTimeoutMs = Math.min(JOB_TIMEOUT_MS, numberEnv('RUNNER_JOB_TIMEOUT_MS', JOB_TIMEOUT_MS));
   const server = createRunnerServer({
