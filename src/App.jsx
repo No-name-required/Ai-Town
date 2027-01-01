@@ -6,6 +6,7 @@ import { LS_KEY, rand, pick, roleOf, brainReady, isDemo, escapeHtmlLite, firstNa
 import { Stat, TownMap, AgentDrawer, AreasPanel, AreaDrawer, HallModal, BrainPanel, AddAgentModal } from './components.jsx';
 import { ToolLibraryModal } from './tools-ui.jsx';
 import { ModelCentreModal } from './testing-ui.jsx';
+import { ChannelStudioModal } from './channel-ui.jsx';
 import { MAX_RUNS } from './bench.js';
 import { runAgentTask, applyRuntimeChanges, makeMockAgentCallChat, resetBudgets } from './agent-runtime.js';
 import { gatewayChat } from './gateway.js';
@@ -74,6 +75,7 @@ function Village() {
   const [showAdd, setShowAdd] = useState(false);
   const [showTools, setShowTools] = useState(false);
   const [showCentre, setShowCentre] = useState(false);
+  const [showChannel, setShowChannel] = useState(false);
   const liveBusy = React.useRef(new Set());
   const townRef = React.useRef(town);
   townRef.current = town;
@@ -195,7 +197,6 @@ function Village() {
       creator.posts += 1; creator.views += views;
       s.posts += 1; s.views += views;
       addFeed(`🎬 <b>${creator.name}</b> posted “${topic.t}” — <b>${fmt(views)} views</b>${viral ? ' 🔥 SEMI-VIRAL!' : ''}`, viral ? 'viral' : 'post');
-
       // occasional merch from a popular post
       if (views > 4000 && Math.random() < 0.65) {
         const merch = pick(mine('merch'));
@@ -732,6 +733,7 @@ function Village() {
           <button className="btn gold" data-open-hall onClick={() => setShowHall(true)}>🏛️ Town Hall {stats.reports ? `(${stats.reports})` : ''}</button>
           <button className="btn" data-open-tools onClick={() => setShowTools(true)}>🧰 Tool Library{(town.toolPending || []).length ? ` (${town.toolPending.length} 🔔)` : ''}</button>
           <button className="btn" data-open-centre onClick={() => setShowCentre(true)}>🧪 Testing Centre</button>
+          <button className="btn" data-open-channel onClick={() => setShowChannel(true)}>🕌 Channel Studio{(town.channel?.projects || []).filter(p => p.approval?.status === 'requested').length ? ` (${town.channel.projects.filter(p => p.approval?.status === 'requested').length} 🖐️)` : ''}</button>
           <button className="btn ghost" onClick={() => setTown(t => ({ ...t, running: !t.running }))}>{town.running ? '⏸ Pause' : '▶ Run'}</button>
           {town.sleeping && <button className="btn" onClick={wakeNow}>☀️ Wake town</button>}
           <button className="btn ghost" onClick={resetTown}>↺ New town</button>
@@ -903,6 +905,9 @@ function Village() {
           }}
         />
       )}
+      {showChannel && (
+        <ChannelStudioModal channel={town.channel} onClose={() => setShowChannel(false)} onChange={(next) => setTown(t => ({ ...t, channel: next }))} />
+      )}
       {showTools && (
         <ToolLibraryModal town={town} onClose={() => setShowTools(false)}
           onOverride={(id, patch) => setTown(t => setToolOverride(t, id, patch))}
@@ -936,4 +941,3 @@ function Village() {
     </div>
   );
 }
-
