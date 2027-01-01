@@ -907,7 +907,7 @@ function Village() {
         />
       )}
       {showChannel && (
-        <ChannelStudioModal channel={town.channel} onClose={() => setShowChannel(false)} onChange={(next) => setTown(t => ({ ...t, channel: next }))} />
+        <ChannelStudioModal channel={town.channel} onClose={() => setShowChannel(false)} onChange={(next) => setTown(t => ({ ...t, channel: next }))} runnerTools={town.toolRegistry?.runner || []} runnerInfo={town.toolRegistry?.runnerInfo || null} />
       )}
       {showTools && (
         <ToolLibraryModal town={town} onClose={() => setShowTools(false)}
