@@ -335,7 +335,7 @@ setTitle('11. e2e');
     let res = await wcall('/api/tools');
     let data = await res.json();
     const ids = data.tools.map((t) => t.id).sort().join(',');
-    check('REAL LOCAL', 'GET /api/tools through a real signed runner host → py.script + ffmpeg.probe + ffmpeg.transcode, host online', res.status === 200 && ids === 'ffmpeg.probe,ffmpeg.transcode,py.script' && data.info.runnerHostConfigured === true && data.info.runnerHostOnline === true && data.info.runnerHostTools === 3, `${ids} ${JSON.stringify(data.info)}`);
+    check('REAL LOCAL', 'GET /api/tools through a real signed runner host → py.script + ffmpeg.probe + ffmpeg.transcode + clip.youtube, host online', res.status === 200 && ids === 'clip.youtube,ffmpeg.probe,ffmpeg.transcode,py.script' && data.info.runnerHostConfigured === true && data.info.runnerHostOnline === true && data.info.runnerHostTools === 4, `${ids} ${JSON.stringify(data.info)}`);
     const catText = JSON.stringify(data);
     check('REAL LOCAL', 'catalog leaks no runner host URL, port, secret, service version or local media URL', !catText.includes('127.0.0.1') && !catText.includes(SECRET) && !/pixelton-runner/.test(catText) && !catText.includes('/clip.mp4') && !catText.includes('/v1/'), 'clean');
 
