@@ -55,7 +55,28 @@ export const MEDIA_PRESETS = {
       '-f', 'gif',
     ],
   },
+  // Phase 4 Stage 2: vertical 9:16 clip for Reels / TikTok / Pinterest.
+  // The source is letterboxed (never cropped), so the reciter and any on-screen
+  // text stay whole. Fixed 720×1280 output; optional whole-second start offset.
+  'vertical-9x16': {
+    label: 'Vertical 9:16 MP4 (720×1280, H.264 + AAC, letterboxed)',
+    ext: 'mp4',
+    mime: 'video/mp4',
+    width: 720,
+    height: 1280,
+    maxSeconds: 12,
+    maxBytes: 1200 * 1024,
+    startArg: true,
+    args: [
+      '-vf', 'scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2:black',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '30', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', '64k', '-ac', '1',
+      '-movflags', '+faststart', '-f', 'mp4',
+    ],
+  },
 };
+// Maximum start offset (whole seconds) accepted for presets that allow trimming.
+export const MAX_START_SECONDS = 3600;
 export const MEDIA_PRESET_IDS = Object.keys(MEDIA_PRESETS);
 
 // Parse RUNNER_MEDIA_ALLOW: comma/newline separated "id=https://host/path" entries.
@@ -98,11 +119,11 @@ function clampTimeout(value) {
 }
 
 // ── argument validation (host side) ────────────────────────────────────────
-function validateArgs(toolId, args, allow, extraKeys) {
+function validateArgs(toolId, args, allow, extraKeys, optionalKeys = []) {
   const errors = [];
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return ['"args" must be a JSON object'];
   if (!allow.entries.size) return ['"media" is not available: no media sources are configured on the runner host'];
-  const allowed = ['media', ...extraKeys];
+  const allowed = ['media', ...extraKeys, ...optionalKeys];
   for (const key of Object.keys(args)) if (!allowed.includes(key)) errors.push(`Unknown argument "${key}" for ${toolId}`);
   const ids = [...allow.entries.keys()];
   if (args.media === undefined || args.media === null) errors.push('Missing required field "media"');
@@ -121,7 +142,16 @@ export function validateProbeArgs(args, allow) {
 }
 
 export function validateTranscodeArgs(args, allow) {
-  return validateArgs(FFMPEG_TRANSCODE_TOOL_ID, args, allow, ['preset']);
+  // startSec is only offered by presets that opt in (currently vertical-9x16).
+  const presetName = args && typeof args === 'object' ? args.preset : undefined;
+  const startAllowed = typeof presetName === 'string' && MEDIA_PRESETS[presetName]?.startArg === true;
+  const errors = validateArgs(FFMPEG_TRANSCODE_TOOL_ID, args, allow, ['preset'], startAllowed ? ['startSec'] : []);
+  if (startAllowed && args.startSec !== undefined && args.startSec !== null) {
+    const v = args.startSec;
+    if (typeof v !== 'number' || !Number.isInteger(v)) errors.push('"startSec" must be a whole number of seconds');
+    else if (v < 0 || v > MAX_START_SECONDS) errors.push(`"startSec" must be between 0 and ${MAX_START_SECONDS}`);
+  }
+  return errors;
 }
 
 // ── ffprobe summary ────────────────────────────────────────────────────────
@@ -208,7 +238,10 @@ export async function runFfmpegTranscode(args, opts = {}) {
   const url = allow.entries.get(media);
   const timeoutMs = clampTimeout(opts.timeoutMs);
   const ffmpegBin = opts.ffmpegBin || process.env.RUNNER_FFMPEG || 'ffmpeg';
-  const cap = Number.isFinite(opts.outputCapBytes) && opts.outputCapBytes > 0 ? Math.floor(opts.outputCapBytes) : MAX_MEDIA_OUTPUT_BYTES;
+  const presetCap = Number.isFinite(preset.maxBytes) && preset.maxBytes > 0 ? Math.floor(preset.maxBytes) : MAX_MEDIA_OUTPUT_BYTES;
+  const cap = Number.isFinite(opts.outputCapBytes) && opts.outputCapBytes > 0 ? Math.floor(opts.outputCapBytes) : presetCap;
+  // Optional whole-second start offset, only for presets that opt in; placed before -i for fast seeking.
+  const startSec = preset.startArg && Number.isInteger(args.startSec) && args.startSec > 0 ? args.startSec : 0;
   const workdir = await mkdtemp(path.join(tmpdir(), 'runner-media-'));
   const outPath = path.join(workdir, `output.${preset.ext}`);
   const started = Date.now();
@@ -217,7 +250,9 @@ export async function runFfmpegTranscode(args, opts = {}) {
       cmd: ffmpegBin,
       args: [
         '-y', '-hide_banner', '-nostdin', '-v', 'error',
-        '-protocol_whitelist', INPUT_PROTOCOLS, '-max_redirects', '0', '-i', url,
+        '-protocol_whitelist', INPUT_PROTOCOLS, '-max_redirects', '0',
+        ...(startSec ? ['-ss', String(startSec)] : []),
+        '-i', url,
         '-t', String(preset.maxSeconds),
         ...preset.args,
         outPath,
@@ -238,7 +273,11 @@ export async function runFfmpegTranscode(args, opts = {}) {
     const buf = await readFile(outPath);
     return {
       runtime: 'runner-ffmpeg',
-      result: { media, preset: presetName, mime: preset.mime, bytes: buf.length, base64: buf.toString('base64'), ms: Date.now() - started },
+      result: {
+        media, preset: presetName, mime: preset.mime, bytes: buf.length, base64: buf.toString('base64'), ms: Date.now() - started,
+        ...(startSec ? { startSec } : {}),
+        ...(preset.width ? { width: preset.width, height: preset.height } : {}),
+      },
     };
   } finally {
     try { await rm(workdir, { recursive: true, force: true }); } catch {}
@@ -279,12 +318,13 @@ export function ffmpegManifests(mediaIds) {
       approval: 'ask',
       timeoutMs: 25000,
       description:
-        `Transcode an allowlisted media source with one registered preset (only the start of longer sources is used): ${presets.join('; ')}. The output is returned as base64 under a ${Math.floor(MAX_MEDIA_OUTPUT_BYTES / 1024)} KB limit, so very long or complex sources are refused with a size error. Only media ids and presets configured on the runner host exist — never arbitrary URLs, paths, filters or codecs.`,
+        `Transcode an allowlisted media source with one registered preset (only the start of longer sources is used): ${presets.join('; ')}. The output is returned as base64 (under a ${Math.floor(MAX_MEDIA_OUTPUT_BYTES / 1024)} KB limit for the first three presets; vertical-9x16 allows ${Math.floor(MEDIA_PRESETS['vertical-9x16'].maxBytes / 1024)} KB), so very long or complex sources are refused with a size error. Only media ids and presets configured on the runner host exist — never arbitrary URLs, paths, filters or codecs.`,
       inputSchema: {
         type: 'object',
         properties: {
           media: { type: 'string', enum: mediaIds, description: `Media id from the runner host allowlist: ${mediaIds.join(', ')}.` },
           preset: { type: 'string', enum: MEDIA_PRESET_IDS, description: `Output preset: ${presets.join('; ')}.` },
+          startSec: { type: 'integer', minimum: 0, maximum: MAX_START_SECONDS, description: 'Optional whole-second start offset for presets that support it (vertical-9x16).' },
         },
         required: ['media', 'preset'],
       },
