@@ -158,6 +158,7 @@ function Village() {
       s.feed = s.feed.slice(0, 60);
       return s;
     }
+
     const stamp = `Day ${s.day} · ${s.hour}:00`;
     const spendTokens = (n, agent) => {
       const used = Math.min(n, Math.max(s.tokensLeft, 0));
@@ -941,3 +942,4 @@ function Village() {
     </div>
   );
 }
+
