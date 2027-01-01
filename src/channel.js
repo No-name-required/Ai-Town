@@ -268,9 +268,105 @@ export function attachAsset(state, projectId, asset) {
     if (!String(asset.sourceRef || '').trim()) errors.push('Asset must record which approved source it was made from.');
   }
   if (errors.length) return { ok: false, errors, state };
-  const rec = { id: asset.id || `asset-${Date.now().toString(36)}`, mimeType: asset.mimeType, bytes: Number(asset.bytes), width: Number(asset.width), height: Number(asset.height), durationSec: Number(asset.durationSec), hasAudio: asset.hasAudio !== false, base64: String(asset.base64 || ''), sourceRef: String(asset.sourceRef), bufferAssetId: asset.bufferAssetId || null, createdAt: new Date().toISOString() };
+  const rec = { id: asset.id || `asset-${Date.now().toString(36)}`, mimeType: asset.mimeType, bytes: Number(asset.bytes), width: Number(asset.width), height: Number(asset.height), durationSec: Number(asset.durationSec), hasAudio: asset.hasAudio !== false, base64: String(asset.base64 || ''), sourceRef: String(asset.sourceRef), bufferAssetId: asset.bufferAssetId || null, filename: String(asset.filename || ''), mediaId: asset.mediaId || null, preset: asset.preset || null, startSec: Number.isInteger(asset.startSec) ? asset.startSec : null, createdAt: new Date().toISOString() };
   const projects = (state.projects || []).map(x => x.id === projectId ? pushHistory({ ...x, production: { ...x.production, asset: rec, status: 'ready' }, stage: STAGES[Math.max(STAGES.indexOf(x.stage), STAGES.indexOf('production'))] }, 'asset', `Asset attached: ${rec.mimeType} ${rec.width}×${rec.height}, ${rec.durationSec}s, ${rec.bytes} B.`) : x);
   return { ok: true, asset: rec, state: { ...state, projects } };
+}
+
+// ── production: FFmpeg runner renders (Stage 2) ──────────────────────────────
+// Production House drives the existing runner host with `ffmpeg.probe` and
+// `ffmpeg.transcode`. The runner only accepts media *ids* from its own
+// RUNNER_MEDIA_ALLOW list and fixed presets — the browser never sends a URL, a
+// path, a filter or a codec. These rules decide when a render is allowed and
+// turn a real transcode result into an honest asset record.
+export const RENDER_PRESET = { id: 'vertical-9x16', width: 720, height: 1280, maxSeconds: 12, minSeconds: 5, maxBytes: 1200 * 1024, mime: 'video/mp4' };
+export const MEDIA_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const MAX_START_SEC = 3600;
+// Base64 that decodes to this many bytes (ignoring whitespace/URL-safe alphabet).
+export function base64Bytes(text) {
+  const s = String(text || '').replace(/\s+/g, '');
+  if (!s || /[^A-Za-z0-9+/=_-]/.test(s)) return -1;
+  const pad = s.endsWith('==') ? 2 : s.endsWith('=') ? 1 : 0;
+  return Math.floor((s.length * 3) / 4) - pad;
+}
+// Read-only facts from an `ffmpeg.probe` result (never trusts free-form fields).
+export function probeFacts(probe) {
+  if (!probe || typeof probe !== 'object') return { ok: false, errors: ['No probe result yet.'] };
+  const streams = Array.isArray(probe.streams) ? probe.streams : [];
+  const video = streams.find(s => s && s.codecType === 'video') || null;
+  const audio = streams.find(s => s && s.codecType === 'audio') || null;
+  const durationSec = Number(probe.format?.durationSec);
+  return {
+    ok: true,
+    media: typeof probe.media === 'string' ? probe.media : null,
+    durationSec: Number.isFinite(durationSec) && durationSec > 0 ? durationSec : null,
+    width: Number(video?.width) > 0 ? Number(video.width) : null,
+    height: Number(video?.height) > 0 ? Number(video.height) : null,
+    videoCodec: video?.codecName || null, frameRate: video?.frameRate || null,
+    hasVideo: !!video, hasAudio: !!audio,
+    sizeBytes: Number(probe.format?.sizeBytes) > 0 ? Number(probe.format.sizeBytes) : null,
+  };
+}
+// Gate: may Production House render this project at all?
+export function planRender(project, mediaId, startSec = 0) {
+  const errors = [];
+  if (!project) return { ok: false, errors: ['Unknown project.'], startSec: 0 };
+  if (project.source?.permission !== 'allowed') errors.push('The source permission must be recorded as allowed before production.');
+  if (project.source?.permission === 'allowed' && !String(project.source?.permissionNote || '').trim()) errors.push('The permission note (how permission was obtained) is required before production.');
+  const pv = validatePassage(project.passage);
+  if (!pv.ok) errors.push(...pv.errors);
+  if (project.passage?.approved !== true) errors.push('The passage must be confirmed before production.');
+  const id = String(mediaId || '').trim();
+  if (!MEDIA_ID_RE.test(id)) errors.push('Pick a media id that is allowlisted on the runner host (RUNNER_MEDIA_ALLOW).');
+  const st = Number(startSec === '' || startSec === null || startSec === undefined ? 0 : startSec);
+  if (!Number.isInteger(st) || st < 0 || st > MAX_START_SEC) errors.push(`Start offset must be a whole number of seconds from 0 to ${MAX_START_SEC}.`);
+  return { ok: errors.length === 0, errors, startSec: Number.isInteger(st) ? st : 0, mediaId: id };
+}
+// Gate: is the probed source usable for a 9:16 recitation clip?
+export function checkRenderProbe(facts, startSec = 0) {
+  const errors = [];
+  if (!facts || facts.ok !== true) return { ok: false, errors: ['Probe the source first.'] };
+  if (!facts.hasVideo) errors.push('The source has no video stream — a 9:16 clip needs the recitation video.');
+  if (!facts.hasAudio) errors.push('The source has no audio stream — a recitation clip must keep its audio.');
+  if (!(facts.durationSec > 0)) errors.push('The source duration is unknown.');
+  else {
+    if (facts.durationSec < RENDER_PRESET.minSeconds) errors.push(`The source is only ${facts.durationSec}s long; clips need at least ${RENDER_PRESET.minSeconds}s.`);
+    const remaining = facts.durationSec - (Number(startSec) || 0);
+    if (remaining < RENDER_PRESET.minSeconds) errors.push(`Starting at ${Number(startSec) || 0}s leaves less than ${RENDER_PRESET.minSeconds}s of source.`);
+  }
+  const expectedDurationSec = facts.durationSec > 0 ? Math.round(Math.min(RENDER_PRESET.maxSeconds, Math.max(0, facts.durationSec - (Number(startSec) || 0))) * 10) / 10 : 0;
+  return { ok: errors.length === 0, errors, expectedDurationSec };
+}
+// Turn a real `ffmpeg.transcode` result into an asset record for attachAsset.
+// Only the fixed vertical-9x16 preset is accepted, and the bytes must match.
+export function assetFromRender({ project, mediaId, startSec = 0, facts, result }) {
+  const plan = planRender(project, mediaId, startSec);
+  if (!plan.ok) return { ok: false, errors: plan.errors };
+  const chk = checkRenderProbe(facts, plan.startSec);
+  if (!chk.ok) return { ok: false, errors: chk.errors };
+  const r = result && typeof result === 'object' ? result : {};
+  const errors = [];
+  if (r.preset !== RENDER_PRESET.id) errors.push(`The runner did not use the ${RENDER_PRESET.id} preset.`);
+  if (r.mime !== RENDER_PRESET.mime) errors.push('The rendered file is not an MP4 video.');
+  if (Number(r.width) !== RENDER_PRESET.width || Number(r.height) !== RENDER_PRESET.height) errors.push(`The rendered clip must be ${RENDER_PRESET.width}×${RENDER_PRESET.height}.`);
+  const bytes = Number(r.bytes);
+  const decoded = base64Bytes(r.base64);
+  if (!(bytes > 0)) errors.push('The rendered file is empty.');
+  if (decoded < 0) errors.push('The rendered file bytes are missing or not base64.');
+  else if (bytes > 0 && decoded !== bytes) errors.push(`The rendered file size does not match its bytes (${decoded} ≠ ${bytes}).`);
+  if (bytes > RENDER_PRESET.maxBytes) errors.push(`The rendered clip is ${Math.ceil(bytes / 1024)} KB, over the ${Math.floor(RENDER_PRESET.maxBytes / 1024)} KB limit. Choose a different start or a shorter source.`);
+  if (r.media !== plan.mediaId) errors.push('The runner rendered a different media id than requested.');
+  if (r.startSec !== undefined && Number(r.startSec) !== plan.startSec) errors.push('The runner rendered a different start offset than requested.');
+  if (errors.length) return { ok: false, errors };
+  return {
+    ok: true,
+    asset: {
+      mimeType: RENDER_PRESET.mime, width: RENDER_PRESET.width, height: RENDER_PRESET.height,
+      durationSec: chk.expectedDurationSec, bytes, base64: String(r.base64), hasAudio: true,
+      sourceRef: `media:${plan.mediaId} · ${project.source.url}`,
+      filename: `${project.taskId}-vertical-9x16.mp4`, mediaId: plan.mediaId, preset: RENDER_PRESET.id, startSec: plan.startSec,
+    },
+  };
 }
 
 // ── writing ──────────────────────────────────────────────────────────────────
