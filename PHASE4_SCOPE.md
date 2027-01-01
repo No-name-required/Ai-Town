@@ -73,8 +73,9 @@ Hard rules (carried for the whole phase):
 
 - Stage 2: done — see "Stage 2" above (Production House drives `ffmpeg.probe`/`ffmpeg.transcode`
   to make real 9:16 clips and attaches the export bytes).
-- Stage 3: writing/QC agents — have town agents (Town Hall) do discovery research, drafting and
-  QC through the existing agent runtime + approval centre, feeding the same project records.
+- Stage 3: done — see "Stage 3" above (town agents research candidates, draft captions and
+  review the QC checklist through the existing agent runtime; every reply is a proposal the user
+  reviews and applies).
 - Stage 4: scheduling automation and status polling (post status, failures, retries).
 
 ## Stage 2 (this change): Production House makes real 9:16 clips
@@ -105,6 +106,57 @@ Hard rules (carried for the whole phase):
   via `startSec`, attach + auto QC 9:16 checks) + mocked-host reply cap. No network, no posting.
 - `scripts/phase3b-runner-host-tests.mjs` / `-m3.mjs`: preset list + reply-cap expectations updated
   to the new preset and cap (291/291 still pass).
+
+## Stage 3 (this change): town agents help Discovery, Writing and QC
+
+Town agents (Town Hall) can now help the three Channel Studio houses. They run through the
+**existing** agent runtime (`runAgentTask` + the approved model assignment gate) and the Agent
+assignments approval centre; there is no new model integration. Every agent reply is a
+**proposal** the user reviews and applies item by item — nothing is applied, ticked, scheduled or
+published by an agent.
+
+- `src/channel-agents.js` (new, pure — no network): `approvedAgents()` (only agents with
+  `modelAssignment.approved === true` are offered), `buildCaptionPrompt()`, `buildQcPrompt()`,
+  `buildDiscoveryPrompt()`, `extractJson()` (balanced, string-aware, tolerates prose/code fences),
+  `validateCaptionDraft()`, `parseCaptionProposal()`, `parseQcReview()`,
+  `parseDiscoveryCandidates()`, `makeProposal()`, `addProjectProposal()`,
+  `applyCaptionProposal()`, `rejectProposal()`, `acceptQcItem()`, `addDiscoveryProposal()`,
+  `dismissDiscoveryProposal()`, `markDiscoveryCandidateUsed()`. Limits: `MAX_PROPOSALS=12`,
+  `MAX_RAW_CHARS=6000`, `MAX_DISCOVERY=12`, `MAX_CANDIDATES=6`, `MAX_CAPTIONS=5` (captions read
+  from one reply; the prompt asks for up to 3).
+- **Writing rules** (enforced in `validateCaptionDraft`, not just prompted): the caption must
+  contain the exact `referenceOf(passage)` string; within `TEXT_LIMITS` and `MAX_HASHTAGS`; **no
+  Arabic script** (agents may never write Arabic or Qur'anic text); every `n:m` reference must be
+  inside the project's surah/ayah range; no other surah name (the project's own name is hidden
+  first, so An-Nasr does not trip on An-Nas); a translation needs a named source, no Arabic,
+  ≤ 600 chars, source name ≤ 80.
+- **Proposals**: stored per project at `project.agentProposals` (`pending` → `applied` /
+  `rejected`), keeping the agent, model, `simulated` flag, `raw` reply (clipped), `items`,
+  `rejected` (with reasons) and `errors`. Discovery suggestions are channel-level at
+  `channel.discoverySuggestions`; opening a candidate goes through `newProject()` and permission
+  always starts as **pending**.
+- **Apply caption**: sets `writing[platform].draftedBy = { agentId, agentName, model, simulated,
+  at, proposalId }`, status `draft`, clears `arabicSource`; refused if the project is approved or
+  the proposal already handled. Any manual edit resets `draftedBy`.
+- **QC review**: verdicts `pass | fail | unclear`; unknown ids dropped, duplicates ignored,
+  unanswered items listed as `missing`. `acceptQcItem()` only accepts `pass`, ticks
+  `qc.manual[id]` and records `qc.manualSource[id] = { from: 'agent', agentId, agentName,
+  simulated, model, verdict, note, acceptedBy: 'user', at, proposalId }` — the click stays the
+  user's, and the agent's reason is kept on the item. Refused if the project is approved.
+- `src/channel.js`: `emptyChannelState()` adds `discoverySuggestions`; `newProject` adds
+  `agentProposals` and `qc.manualSource`; `emptyDraft()` adds `arabicSource` and `draftedBy`;
+  `normChannelState` preserves/clamps all of the new fields (`normProposal`, `normManualSource`).
+- `src/channel-ui.jsx`: shared `AgentControls` (approved-agent picker, "Simulated (mock)"
+  checkbox, run button) in Discovery research, Writing and QC; proposal lists with Apply /
+  Dismiss / raw reply; QC items show "↳ ticked from <agent>'s answer: …". Simulated runs are
+  labelled everywhere and never presented as real model replies.
+- `src/App.jsx`: passes `town.agents` and an `onRunAgent` wrapper around `handleRunAgentTask`
+  into Channel Studio.
+- `scripts/phase4-stage3-tests.mjs`: 22 pure checks (no network, no model calls, no posting) —
+  prompt contents, JSON extraction, caption strictness (Arabic / missing reference / wrong verse
+  / other surah / limits / hashtags / translation source), apply & reject provenance, QC parsing
+  and accept rules, discovery candidates, proposal normalisation, `approvedAgents()`, and one
+  simulated runtime run showing the fixed mock reply is honestly rejected with its raw text kept.
 
 ## Environment names (exact)
 
