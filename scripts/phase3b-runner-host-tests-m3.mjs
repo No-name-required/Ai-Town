@@ -138,8 +138,8 @@ const expectHostError = async (fn, code, status) => {
   check('UNIT', 'manifest 401 → configured but offline, no tools, no host message leaked', unauth.configured === true && unauth.online === false && unauth.tools.length === 0, '');
   const redirect = await host.listHostTools(HOST_ENV, mockFetch(() => new Response('', { status: 302, headers: { location: 'https://evil.example/x' } })));
   check('UNIT', 'manifest redirect (302) is not followed and counts as offline', redirect.online === false && redirect.tools.length === 0, '');
-  const hugeManifest = await host.listHostTools(HOST_ENV, mockFetch(() => new Response('{"ok":true,"tools":[],"pad":"' + 'x'.repeat(320 * 1024) + '"}', { status: 200 })));
-  check('UNIT', 'oversized manifest reply (>300 KB) → offline', hugeManifest.online === false && hugeManifest.tools.length === 0, '');
+  const hugeManifest = await host.listHostTools(HOST_ENV, mockFetch(() => new Response('{"ok":true,"tools":[],"pad":"' + 'x'.repeat(host.MAX_HOST_RESPONSE_CHARS + 1024) + '"}', { status: 200 })));
+  check('UNIT', 'oversized manifest reply (over the reply cap) → offline', hugeManifest.online === false && hugeManifest.tools.length === 0, '');
   check('UNIT', 'unconfigured env → listHostTools returns configured:false without fetching', (() => { let n = 0; return host.listHostTools({}, async () => { n++; return jsonReply({}); }).then((x) => x.configured === false && x.online === false && x.tools.length === 0 && n === 0); })(), '');
 
   // ── callHostTool: request shape, success and error mapping ──
@@ -182,8 +182,8 @@ const expectHostError = async (fn, code, status) => {
   check('UNIT', 'network failure → runner_host_unreachable 502 with a fixed message (no URL, no secret, no raw error text)', netErr.ok && netErr.detail.includes('Could not reach the runner host') && !netErr.detail.includes('runner.example.com') && !netErr.detail.includes(HOST_SECRET) && !netErr.detail.includes('ECONNREFUSED'), netErr.detail);
   const redirRun = await expectHostError(() => host.callHostTool(HOST_ENV, 'py.script', {}, mockFetch(() => new Response('', { status: 302, headers: { location: 'https://evil.example/v1/run' } }))), 'runner_host_unreachable', 502);
   check('UNIT', 'redirect on /v1/run is refused (never followed)', redirRun.ok && /redirect/.test(redirRun.detail), redirRun.detail);
-  const bigReply = await expectHostError(() => host.callHostTool(HOST_ENV, 'ffmpeg.transcode', {}, mockFetch(() => new Response('{"ok":true,"result":{"base64":"' + 'A'.repeat(310 * 1024) + '"}}', { status: 200 }))), 'runner_host_unreachable', 502);
-  check('UNIT', 'reply over 300 KB is refused instead of buffered for the browser', bigReply.ok && /larger than/.test(bigReply.detail), bigReply.detail);
+  const bigReply = await expectHostError(() => host.callHostTool(HOST_ENV, 'ffmpeg.transcode', {}, mockFetch(() => new Response('{"ok":true,"result":{"base64":"' + 'A'.repeat(host.MAX_HOST_RESPONSE_CHARS + 1024) + '"}}', { status: 200 }))), 'runner_host_unreachable', 502);
+  check('UNIT', 'reply over the reply cap is refused instead of buffered for the browser', bigReply.ok && /larger than/.test(bigReply.detail), bigReply.detail);
   const garbage = await expectHostError(() => host.callHostTool(HOST_ENV, 'py.script', {}, mockFetch(() => new Response('<html>bad gateway</html>', { status: 502 }))), 'runner_host_unreachable', 502);
   check('UNIT', 'non-JSON host reply → runner_host_unreachable 502', garbage.ok, garbage.detail);
   const wrongTool = await expectHostError(() => host.callHostTool(HOST_ENV, 'py.script', {}, mockFetch(() => jsonReply({ ok: true, toolId: 'ffmpeg.probe', runtime: 'runner-ffmpeg', result: {} }))), 'runner_host_unreachable', 502);
