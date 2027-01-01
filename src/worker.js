@@ -264,7 +264,7 @@ async function handleToolRun(request, env, url) {
 // The Buffer API key is a Worker secret (BUFFER_API_KEY, optional BUFFER_ORG_ID).
 // Nothing here ever returns the key; errors are fixed codes and messages.
 const BUFFER_POST_BYTES = 64 * 1024;
-const BUFFER_UPLOAD_BYTES = 5 * 1024 * 1024; // request JSON cap around a 3 MB file
+const BUFFER_UPLOAD_BYTES = 17 * 1024 * 1024; // request JSON cap around a 12 MB file (base64)
 const bufferCalls = []; // tiny in-isolate rate window: 40 Buffer calls/minute
 function bufferRateOk(now = Date.now()) {
   while (bufferCalls.length && now - bufferCalls[0] > 60000) bufferCalls.shift();
