@@ -272,7 +272,9 @@ a generic message), `runner_timeout` 504, `runner_job_error` 502, `too_large` 41
   (`data-runner-status`) showing online / offline / not connected, offline catalog text lists
   HTTP, MCP, Python and FFmpeg. No layout change; no `src/index.css` change.
 - Tests: `node scripts/phase3b-runner-host-tests.mjs` → **289/289 passed (109 real-local, 180
-  unit)** (sections 9–11 cover signing vector vs `runner/auth.mjs`, config guard, schema
+  unit)** (sections 1–8 are in that entry file; sections 9–11 live in
+  `scripts/phase3b-runner-host-tests-m3.mjs`, imported by the entry file, so each source file
+  stays small enough to edit and push) (sections 9–11 cover signing vector vs `runner/auth.mjs`, config guard, schema
   sanitising, manifest cache/TTL/fresh/stale/401/302/oversize, every `callHostTool` mapping, URL
   masking, timeout, redirect refusal, big reply, wrong `toolId`; `runner.js` dispatch + Worker
   routes; client gate; in-process Worker → real host e2e). Phase 3A suite still **117/117 passed
