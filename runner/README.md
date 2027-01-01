@@ -135,8 +135,31 @@ docker run --rm -p 8080:8080 \
 The image is `node:22-bookworm-slim` + `python3` + `ffmpeg` (with `ffprobe`), runs as the
 unprivileged `node` user, and has a `/v1/health` HEALTHCHECK. Deploy it on any container host
 (Fly.io Machines, Render, Railway, or Cloudflare Containers), terminate TLS there, then set
-`RUNNER_HOST_URL` and `RUNNER_HOST_SECRET` as Cloudflare Worker secrets (M3 connects the Worker
-to it).
+`RUNNER_HOST_URL` and `RUNNER_HOST_SECRET` as Cloudflare Worker secrets.
+
+## Connecting the Worker (M3)
+
+The Worker (`src/runner-host.js`) signs every host request with HMAC-SHA256 and talks to the host
+at its origin (`/v1/manifest`, `/v1/run`). Worker configuration:
+
+| Worker variable | Notes |
+| --- | --- |
+| `RUNNER_HOST_URL` | Host origin only (e.g. `https://your-runner.fly.dev`). Must be https unless it is a loopback address (local testing). No path, query or credentials. |
+| `RUNNER_HOST_SECRET` | Same value as the host's `RUNNER_HOST_SECRET`, ≥32 chars. Set it as a Worker secret, never in source. |
+
+How the Worker reports host outcomes (`{ok:false, error, message}` on `/api/tools/run`):
+
+| Situation | Error | HTTP |
+| --- | --- | --- |
+| `RUNNER_HOST_URL`/`RUNNER_HOST_SECRET` not set | `runner_host_not_configured` | 503 |
+| Host unreachable, timed out, 5xx, redirect, bad JSON, oversized or mismatched reply | `runner_host_unreachable` (or `runner_timeout` on timeout) | 502 / 504 |
+| Host rejected the Worker's signature (secret mismatch or clock skew) | `runner_host_unauthorized` | 502 |
+| Host answered but does not offer the tool | `unknown_tool` | 404 |
+| Host answered `invalid_args` / `too_large` / `rate_limited` / `runner_busy` / `runner_job_error` | same code passed through | 400 / 413 / 429 / 503 / 502 |
+
+`/api/tools` `info` reports `runnerHostConfigured`, `runnerHostOnline`, `runnerHostTools`, and the
+Tool Library status line shows whether the Python/FFmpeg host is online, offline or not
+connected. Host URLs, secrets and paths are never included in Worker responses or logs.
 
 ## Tests
 
