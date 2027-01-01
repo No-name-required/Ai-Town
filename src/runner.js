@@ -193,7 +193,7 @@ async function readCapped(res, maxBytes) {
   return { text: new TextDecoder().decode(all), truncated };
 }
 
-const clampMs = (v, fallback) => { const n = Number(v); return Number.isFinite(n) ? Math.max(10, Math.min(60000, n)) : fallback; };
+const clampMs = (v, fallback) => { const n = Number(v); return Number.isFinite(n) ? Math.max(10, Math.min(180000, n)) : fallback; };
 
 export async function runHttpFetch(env, args, fetchImpl = fetch, opts = {}) {
   const timeoutMs = clampMs(opts.timeoutMs, HTTP_TIMEOUT_MS);
@@ -461,7 +461,7 @@ export async function runRunnerTool(env, toolId, args, fetchImpl = fetch, opts =
     if (summarized && summarized.isError) throw new RunnerError('tool_error', String(summarized.text || 'The MCP tool reported an error.').slice(0, 500), 502);
     return { runtime: 'mcp', result: { server: target.server.id, tool: target.entry.remote, text: summarized?.text ?? '', ms: Date.now() - started } };
   }
-  if (id.startsWith('py.') || id.startsWith('ffmpeg.')) {
+  if (id.startsWith('py.') || id.startsWith('ffmpeg.') || id.startsWith('clip.')) {
     // Python / FFmpeg: only registered jobs on the separate runner host. The
     // Worker validates arguments against the host's own manifest schema first,
     // then the host validates them again before running a fixed script/preset.
@@ -479,7 +479,8 @@ export async function runRunnerTool(env, toolId, args, fetchImpl = fetch, opts =
     const errors = validateRunnerArgs(target.inputSchema, args ?? {});
     if (errors.length) throw new RunnerError('invalid_args', `Invalid arguments: ${errors.join('; ')}`, 400);
     try {
-      const out = await callHostTool(env, id, args ?? {}, fetchImpl, opts);
+      const callOpts = opts.timeoutMs ? opts : { ...opts, timeoutMs: target.timeoutMs };
+      const out = await callHostTool(env, id, args ?? {}, fetchImpl, callOpts);
       return { runtime: out.runtime, result: out.result };
     } catch (err) {
       if (err instanceof RunnerHostError) throw new RunnerError(err.code, err.message, err.status);
