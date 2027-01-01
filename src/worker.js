@@ -1,1 +1,400 @@
-// ── AI Village Worker: static assets + Model Gateway ─────────────────────────\n// The Model Gateway keeps provider API keys server-side (Cloudflare Worker\n// secrets). The browser only ever calls same-origin /api/* routes — it never\n// talks to a provider directly and never sees a key.\n//\n// Intended flow: Provider → Model Gateway → Agent → Approved Tools → Results → Town Hall\n// Adding another provider later = add an entry to PROVIDERS (and a normaliser\n// if its catalogue uses a different shape). Agent logic stays untouched.\n//\n// Phase 3A adds the Tool Runner on the same Worker (src/runner.js):\n//   GET  /api/tools      catalog of server-side runner tools + connection status\n//   POST /api/tools/run  run one catalog tool (same-origin, allowlisted hosts,\n//                        rate limited, validated args, structured errors)\n// Phase 3B (M3) adds Python / FFmpeg tools from the separate runner host\n// (src/runner-host.js): RUNNER_HOST_URL + RUNNER_HOST_SECRET, signed requests.\n// The existing gateway routes above are unchanged.\n\nimport { listRunnerTools, runRunnerTool, checkRunnerRateLimit, RunnerError } from './runner.js';\nimport {\n  BufferError, readBufferConfig, listBufferOrganizations, resolveBufferOrgId, listBufferChannels,\n  listBufferScheduledPosts, createBufferPost, uploadBufferAsset, SCHEDULED_CAP,\n} from './buffer.js';\n\nconst PROVIDERS = {\n  openrouter: {\n    id: 'openrouter',\n    label: 'OpenRouter',\n    kind: 'openai-compatible',\n    baseUrl: 'https://openrouter.ai/api/v1',\n    keyEnv: 'OPENROUTER_API_KEY',\n    keyUrl: 'https://openrouter.ai/keys',\n    note: 'One key, many developers’ models. Key stays in Cloudflare as a Worker secret.',\n  },\n};\n\nconst MAX_BODY_BYTES = 128 * 1024;\nconst UPSTREAM_TIMEOUT_MS = 55000;\nconst MODELS_TTL_MS = 10 * 60 * 1000;\nconst modelCache = new Map(); // provider id -> { at, payload }\n\nconst json = (data, status = 200, extra = {}) => new Response(JSON.stringify(data), {\n  status,\n  headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extra },\n});\nconst fail = (status, error, message, more = {}) => json({ ok: false, error, message, ...more }, status);\nconst num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };\n\nfunction keyOf(env, p) {\n  const k = env ? env[p.keyEnv] : '';\n  return typeof k === 'string' ? k.trim() : '';\n}\n\n// ── catalogue normalisation (never hardcodes models; whatever the provider\n//    currently lists is what the Testing Centre sees) ────────────────────────\nfunction normalizeModel(m, providerId) {\n  const p = m?.pricing || {};\n  const sp = Array.isArray(m?.supported_parameters) ? m.supported_parameters : [];\n  const mods = Array.isArray(m?.architecture?.input_modalities) ? m.architecture.input_modalities : [];\n  const prompt = num(p.prompt), completion = num(p.completion);\n  const name = String(m?.name || m?.id || '');\n  return {\n    provider: providerId,\n    id: String(m?.id || ''),\n    name,\n    vendor: name.includes(':') ? name.split(':')[0].trim() : String(m?.id || '').split('/')[0],\n    free: prompt === 0 && completion === 0,\n    pricing: { prompt, completion, request: num(p.request), image: num(p.image) },\n    contextLength: num(m?.context_length) || null,\n    maxCompletionTokens: num(m?.top_provider?.max_completion_tokens) || null,\n    tools: sp.includes('tools'),\n    structured: sp.includes('structured_outputs') || sp.includes('response_format'),\n    reasoning: sp.includes('reasoning') || sp.includes('include_reasoning') || !!m?.reasoning,\n    vision: mods.includes('image'), audio: mods.includes('audio'), video: mods.includes('video'),\n    created: num(m?.created) || null,\n    description: String(m?.description || '').slice(0, 240),\n  };\n}\n\nfunction upstreamHeaders(env, p, url, withKey) {\n  const h = { 'HTTP-Referer': url.origin, 'X-Title': 'AI Village Model Gateway' };\n  if (withKey) h.Authorization = `Bearer ${keyOf(env, p)}`;\n  return h;\n}\n\nasync function listModels(env, p, url, { fresh = false } = {}) {\n  const cached = modelCache.get(p.id);\n  if (!fresh && cached && Date.now() - cached.at < MODELS_TTL_MS) return { ...cached.payload, cached: true };\n  const key = keyOf(env, p);\n  const ctrl = new AbortController();\n  const timer = setTimeout(() => ctrl.abort(), 20000);\n  try {\n    const res = await fetch(`${p.baseUrl}/models`, { headers: upstreamHeaders(env, p, url, !!key), signal: ctrl.signal });\n    if (!res.ok) throw new Error(`catalogue request returned ${res.status}`);\n    const data = await res.json();\n    const models = (Array.isArray(data?.data) ? data.data : [])\n      .map((m) => normalizeModel(m, p.id)).filter((m) => m.id)\n      .sort((a, b) => Number(b.free) - Number(a.free) || a.name.localeCompare(b.name));\n    const payload = { ok: true, provider: p.id, source: p.id, fetchedAt: Date.now(), count: models.length, models };\n    modelCache.set(p.id, { at: Date.now(), payload });\n    return payload;\n  } finally { clearTimeout(timer); }\n}\n\n// ── chat request validation: whitelist only harmless generation params ───────\nconst CHAT_ROLES = new Set(['system', 'user', 'assistant', 'tool']);\n\nfunction cleanMessages(input) {\n  if (!Array.isArray(input) || input.length === 0 || input.length > 24) return null;\n  const out = [];\n  for (const m of input) {\n    if (!m || typeof m !== 'object' || !CHAT_ROLES.has(m.role)) return null;\n    if (Array.isArray(m.content)) {\n      const parts = m.content.filter((c) => c && c.type === 'text' && typeof c.text === 'string').map((c) => ({ type: 'text', text: c.text.slice(0, 20000) }));\n      if (!parts.length) return null;\n      out.push({ role: m.role, content: parts });\n      continue;\n    }\n    if (m.content != null && typeof m.content !== 'string') return null;\n    const msg = { role: m.role, content: String(m.content ?? '').slice(0, 20000) };\n    if (m.role === 'tool') {\n      if (typeof m.tool_call_id !== 'string' || !m.tool_call_id) return null;\n      msg.tool_call_id = m.tool_call_id.slice(0, 200);\n    }\n    if (Array.isArray(m.tool_calls)) {\n      const calls = m.tool_calls.slice(0, 8).filter((c) => c && c.id && c.function && typeof c.function.name === 'string');\n      if (calls.length) msg.tool_calls = calls.map((c) => ({ id: String(c.id).slice(0, 200), type: 'function', function: { name: String(c.function.name).slice(0, 80), arguments: typeof c.function.arguments === 'string' ? c.function.arguments.slice(0, 8000) : JSON.stringify(c.function.arguments || {}) } }));\n    }\n    out.push(msg);\n  }\n  return out;\n}\n\nfunction cleanTools(input) {\n  if (input == null) return undefined;\n  if (!Array.isArray(input) || input.length > 16) return null;\n  const out = [];\n  for (const t of input) {\n    const f = t && t.function;\n    if (!t || t.type !== 'function' || !f || typeof f.name !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(f.name)) return null;\n    out.push({ type: 'function', function: { name: f.name, description: String(f.description || '').slice(0, 1000), parameters: f.parameters && typeof f.parameters === 'object' ? f.parameters : { type: 'object', properties: {} } } });\n  }\n  return out;\n}\n\nfunction cleanChatBody(body) {\n  if (!body || typeof body !== 'object') return { error: 'Body must be a JSON object.' };\n  const provider = String(body.provider || 'openrouter');\n  const p = PROVIDERS[provider];\n  if (!p) return { error: `Unknown provider \"${provider}\".` };\n  const model = typeof body.model === 'string' ? body.model.trim() : '';\n  if (!model || model.length > 200) return { error: 'A model ID is required.' };\n  const messages = cleanMessages(body.messages);\n  if (!messages) return { error: 'messages must be a non-empty list of chat messages (max 24).' };\n  const tools = cleanTools(body.tools);\n  if (tools === null) return { error: 'tools must be a list of function definitions (max 16).' };\n  const payload = { model, messages, usage: { include: true } };\n  if (tools && tools.length) payload.tools = tools;\n  if (typeof body.tool_choice === 'string' && ['auto', 'none', 'required'].includes(body.tool_choice)) payload.tool_choice = body.tool_choice;\n  if (Number.isFinite(Number(body.temperature))) payload.temperature = Math.max(0, Math.min(2, Number(body.temperature)));\n  if (Number.isFinite(Number(body.top_p))) payload.top_p = Math.max(0, Math.min(1, Number(body.top_p)));\n  if (Number.isFinite(Number(body.max_tokens))) payload.max_tokens = Math.max(1, Math.min(4096, Math.round(Number(body.max_tokens))));\n  const rf = body.response_format;\n  if (rf && typeof rf === 'object') {\n    if (rf.type === 'json_object') payload.response_format = { type: 'json_object' };\n    else if (rf.type === 'json_schema' && rf.json_schema && typeof rf.json_schema === 'object') {\n      payload.response_format = { type: 'json_schema', json_schema: { name: String(rf.json_schema.name || 'result').slice(0, 64), strict: !!rf.json_schema.strict, schema: rf.json_schema.schema && typeof rf.json_schema.schema === 'object' ? rf.json_schema.schema : { type: 'object' } } };\n    }\n  }\n  if (Number.isInteger(body.seed)) payload.seed = body.seed;\n  return { provider, p, payload };\n}\n\nasync function handleChat(request, env, url) {\n  const origin = request.headers.get('Origin');\n  if (origin && origin !== url.origin) return fail(403, 'forbidden_origin', 'Cross-origin requests are not allowed.');\n  const declared = Number(request.headers.get('Content-Length') || 0);\n  if (declared > MAX_BODY_BYTES) return fail(413, 'too_large', 'Request body is too large.');\n  const raw = await request.text();\n  if (raw.length > MAX_BODY_BYTES) return fail(413, 'too_large', 'Request body is too large.');\n  let body;\n  try { body = JSON.parse(raw); } catch { return fail(400, 'bad_json', 'Request body must be valid JSON.'); }\n  const parsed = cleanChatBody(body);\n  if (parsed.error) return fail(400, 'bad_request', parsed.error);\n  const { p, payload } = parsed;\n  if (!keyOf(env, p)) return fail(503, 'not_configured', `${p.label} is not connected yet: add the ${p.keyEnv} secret to this Worker in Cloudflare (Settings → Variables and Secrets), then redeploy.`, { provider: p.id, keyEnv: p.keyEnv });\n\n  const ctrl = new AbortController();\n  const timer = setTimeout(() => ctrl.abort(), UPSTREAM_TIMEOUT_MS);\n  const started = Date.now();\n  try {\n    const res = await fetch(`${p.baseUrl}/chat/completions`, {\n      method: 'POST',\n      headers: { 'Content-Type': 'application/json', ...upstreamHeaders(env, p, url, true) },\n      body: JSON.stringify(payload),\n      signal: ctrl.signal,\n    });\n    const ms = Date.now() - started;\n    const text = await res.text();\n    if (!res.ok) {\n      let message = ''; let retryAfter = null;\n      try { const j = JSON.parse(text); message = String(j?.error?.message || j?.message || '').slice(0, 400); } catch { message = text.slice(0, 200); }\n      const ra = Number(res.headers.get('Retry-After'));\n      if (Number.isFinite(ra) && ra > 0) retryAfter = ra;\n      if (res.status === 401 || res.status === 403) return fail(502, 'provider_auth', `${p.label} rejected the Worker secret ${p.keyEnv} (${res.status}). Check the key in Cloudflare.`);\n      if (res.status === 402) return fail(502, 'provider_credit', `${p.label} says the account has insufficient credits (402).`);\n      if (res.status === 429) return fail(429, 'rate_limited', message || `${p.label} rate limit reached — wait a moment and retry.`, { retryAfter, provider: p.id });\n      return fail(502, 'upstream_error', message || `${p.label} returned ${res.status}.`, { upstreamStatus: res.status, provider: p.id });\n    }\n    let data;\n    try { data = JSON.parse(text); } catch { return fail(502, 'upstream_bad_json', `${p.label} returned a response that was not JSON.`); }\n    return json({ ok: true, provider: p.id, model: payload.model, ms, data });\n  } catch (err) {\n    if (err && err.name === 'AbortError') return fail(504, 'upstream_timeout', `${p.label} took too long to answer (${Math.round(UPSTREAM_TIMEOUT_MS / 1000)}s).`);\n    return fail(502, 'upstream_unreachable', `Could not reach ${p.label}. (${String(err?.message || err).slice(0, 200)})`);\n  } finally { clearTimeout(timer); }\n}\n\n// ── Tool Runner (Phase 3A): catalog + same-origin execution ─────────────────\nconst RUN_BODY_BYTES = 24 * 1024;\n\nasync function handleToolCatalog(env, url) {\n  try {\n    const { tools, info } = await listRunnerTools(env);\n    return json({\n      ok: true, tools,\n      info: {\n        httpAllowConfigured: info.httpAllowConfigured, httpHosts: info.httpHosts, mcpServers: info.mcpServers,\n        runnerHostConfigured: info.runnerHostConfigured === true, runnerHostOnline: info.runnerHostOnline === true, runnerHostTools: info.runnerHostTools || 0,\n      },\n    });\n  } catch (err) {\n    return fail(502, 'runner_error', `Could not build the tool catalog. (${String(err?.message || err).slice(0, 200)})`);\n  }\n}\n\nasync function handleToolRun(request, env, url) {\n  const origin = request.headers.get('Origin');\n  if (origin && origin !== url.origin) return fail(403, 'forbidden_origin', 'Cross-origin requests are not allowed.');\n  const declared = Number(request.headers.get('Content-Length') || 0);\n  if (declared > RUN_BODY_BYTES) return fail(413, 'too_large', 'Request body is too large.');\n  const raw = await request.text();\n  if (raw.length > RUN_BODY_BYTES) return fail(413, 'too_large', 'Request body is too large.');\n  let body;\n  try { body = JSON.parse(raw); } catch { return fail(400, 'bad_json', 'Request body must be valid JSON.'); }\n  if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(400, 'bad_request', 'Body must be a JSON object like { \"toolId\": \"http.fetch\", \"args\": { … } }.');\n  const toolId = typeof body.toolId === 'string' ? body.toolId.trim() : '';\n  if (!toolId || toolId.length > 64) return fail(400, 'bad_request', 'toolId is required.');\n  const args = body.args ?? {};\n  if (typeof args !== 'object' || args === null || Array.isArray(args)) return fail(400, 'bad_request', 'args must be a JSON object.');\n  const limited = checkRunnerRateLimit();\n  if (!limited.ok) return json({ ok: false, error: limited.code, message: limited.message, retryAfter: limited.retryAfter }, 429, { 'Retry-After': String(limited.retryAfter) });\n  const started = Date.now();\n  try {\n    const out = await runRunnerTool(env, toolId, args);\n    return json({ ok: true, toolId, runtime: out.runtime, ms: Date.now() - started, result: out.result });\n  } catch (err) {\n    if (err instanceof RunnerError) return fail(err.status || 502, err.code, err.message);\n    return fail(502, 'runner_error', `The tool runner failed. (${String(err?.message || err).slice(0, 200)})`);\n  }\n}\n\n// ── Buffer (Phase 4): publishing house, server-side only ────────────────────\n// The Buffer API key is a Worker secret (BUFFER_API_KEY, optional BUFFER_ORG_ID).\n// Nothing here ever returns the key; errors are fixed codes and messages.\nconst BUFFER_POST_BYTES = 64 * 1024;\nconst BUFFER_UPLOAD_BYTES = 5 * 1024 * 1024; // request JSON cap around a 3 MB file\nconst bufferCalls = []; // tiny in-isolate rate window: 40 Buffer calls/minute\nfunction bufferRateOk(now = Date.now()) {\n  while (bufferCalls.length && now - bufferCalls[0] > 60000) bufferCalls.shift();\n  if (bufferCalls.length >= 40) return { ok: false, retryAfter: Math.max(1, Math.ceil((60000 - (now - bufferCalls[0])) / 1000)) };\n  bufferCalls.push(now);\n  return { ok: true };\n}\nfunction bufferFail(err) {\n  if (err instanceof BufferError) return json({ ok: false, error: err.code, message: err.message, ...(err.extra || {}) }, err.status || 502);\n  return fail(502, 'buffer_error', `The Buffer integration failed. (${String(err?.message || err).slice(0, 200)})`);\n}\nasync function readJsonBody(request, cap) {\n  const declared = Number(request.headers.get('Content-Length') || 0);\n  if (declared > cap) return { error: fail(413, 'too_large', 'Request body is too large.') };\n  const raw = await request.text();\n  if (raw.length > cap) return { error: fail(413, 'too_large', 'Request body is too large.') };\n  try { const body = JSON.parse(raw || '{}'); if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: fail(400, 'bad_request', 'Body must be a JSON object.') }; return { body }; }\n  catch { return { error: fail(400, 'bad_json', 'Request body must be valid JSON.') }; }\n}\nasync function handleBuffer(request, env, url) {\n  const path = url.pathname;\n  const method = request.method.toUpperCase();\n  if (path === '/api/buffer/status') {\n    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');\n    const cfg = readBufferConfig(env);\n    if (!cfg.configured) return json({ ok: true, configured: false, orgConfigured: false, organizations: [], scheduledCap: SCHEDULED_CAP });\n    try {\n      const organizations = cfg.orgId ? [] : await listBufferOrganizations(env);\n      return json({ ok: true, configured: true, orgConfigured: !!cfg.orgId, organizations, scheduledCap: SCHEDULED_CAP });\n    } catch (err) { return bufferFail(err); }\n  }\n  if (path === '/api/buffer/channels' || path === '/api/buffer/scheduled') {\n    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');\n    const lim = bufferRateOk();\n    if (!lim.ok) return json({ ok: false, error: 'rate_limited', message: 'Too many Buffer calls — wait a moment.' }, 429, { 'Retry-After': String(lim.retryAfter) });\n    const organizationId = url.searchParams.get('organizationId') || undefined;\n    try {\n      if (path === '/api/buffer/channels') {\n        const r = await listBufferChannels(env, { organizationId });\n        return json({ ok: true, organizationId: r.organizationId, channels: r.channels, scheduledCap: SCHEDULED_CAP });\n      }\n      const r = await listBufferScheduledPosts(env, { organizationId });\n      return json({ ok: true, organizationId: r.organizationId, posts: r.posts, perChannel: r.perChannel, scheduledCap: SCHEDULED_CAP });\n    } catch (err) { return bufferFail(err); }\n  }\n  // Mutations require a same-origin POST.\n  if (path === '/api/buffer/posts' || path === '/api/buffer/upload') {\n    if (method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.');\n    const origin = request.headers.get('Origin');\n    if (origin && origin !== url.origin) return fail(403, 'forbidden_origin', 'Cross-origin requests are not allowed.');\n    const lim = bufferRateOk();\n    if (!lim.ok) return json({ ok: false, error: 'rate_limited', message: 'Too many Buffer calls — wait a moment.' }, 429, { 'Retry-After': String(lim.retryAfter) });\n    const { body, error } = await readJsonBody(request, path === '/api/buffer/upload' ? BUFFER_UPLOAD_BYTES : BUFFER_POST_BYTES);\n    if (error) return error;\n    try {\n      if (path === '/api/buffer/upload') {\n        const org = body.organizationId || (await resolveBufferOrgId(env)).organizationId;\n        const r = await uploadBufferAsset(env, { organizationId: org, filename: body.filename, base64: body.base64 });\n        return json(r);\n      }\n      const mode = ['draft', 'queue', 'custom'].includes(body.mode) ? body.mode : 'draft';\n      // Scheduled posts count against Buffer Free's 10-per-channel cap.\n      if (mode !== 'draft') {\n        const org = body.organizationId || (await resolveBufferOrgId(env)).organizationId;\n        const sched = await listBufferScheduledPosts(env, { organizationId: org });\n        if ((sched.perChannel[String(body.channelId || '')] || 0) >= SCHEDULED_CAP) {\n          return json({ ok: false, error: 'buffer_scheduled_limit', message: `This channel already has ${SCHEDULED_CAP} scheduled posts (Buffer Free limit).`, scheduledCap: SCHEDULED_CAP }, 409);\n        }\n      }\n      const r = await createBufferPost(env, { ...body, mode });\n      return json(r);\n    } catch (err) { return bufferFail(err); }\n  }\n  return fail(404, 'not_found', 'Unknown API route.');\n}\n\nasync function handleApi(request, env, url) {\n  const path = url.pathname;\n  if (path.startsWith('/api/buffer/')) return handleBuffer(request, env, url);\n  const method = request.method.toUpperCase();\n  if (path === '/api/health') {\n    return json({ ok: true, note: 'Village simulation runs in the browser; this endpoint is a placeholder for future agent API keys.', gateway: true });\n  }\n  if (path === '/api/providers') {\n    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');\n    const providers = Object.values(PROVIDERS).map((p) => ({\n      id: p.id, label: p.label, kind: p.kind, keyEnv: p.keyEnv, keyUrl: p.keyUrl, note: p.note,\n      configured: !!keyOf(env, p),\n      // Catalogue discovery works without a key when the provider allows it.\n      catalogue: true,\n    }));\n    return json({ ok: true, providers });\n  }\n  if (path === '/api/models') {\n    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');\n    const p = PROVIDERS[url.searchParams.get('provider') || 'openrouter'];\n    if (!p) return fail(400, 'unknown_provider', 'Unknown provider.');\n    try {\n      const payload = await listModels(env, p, url, { fresh: url.searchParams.get('fresh') === '1' });\n      return json(payload);\n    } catch (err) {\n      return fail(502, 'catalogue_unavailable', `Could not load the ${p.label} model catalogue (${String(err?.message || err).slice(0, 160)}).`);\n    }\n  }\n  if (path === '/api/chat') {\n    if (method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.');\n    return handleChat(request, env, url);\n  }\n  if (path === '/api/tools') {\n    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');\n    return handleToolCatalog(env, url);\n  }\n  if (path === '/api/tools/run') {\n    if (method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.');\n    return handleToolRun(request, env, url);\n  }\n  return fail(404, 'not_found', 'Unknown API route.');\n}\n\nexport default {\n  async fetch(request, env) {\n    const url = new URL(request.url);\n    if (url.pathname.startsWith('/api/')) return handleApi(request, env, url);\n    const res = await env.ASSETS.fetch(request);\n    if (res.status === 404) {\n      const idx = await env.ASSETS.fetch(new Request(new URL('/index.html', url.origin)));\n      return idx;\n    }\n    return res;\n  },\n};\n\n// Exported for local tests only (the Worker entry ignores these).\nexport const __test = { normalizeModel, cleanChatBody, cleanMessages, cleanTools, PROVIDERS };\n
+// ── AI Village Worker: static assets + Model Gateway ─────────────────────────
+// The Model Gateway keeps provider API keys server-side (Cloudflare Worker
+// secrets). The browser only ever calls same-origin /api/* routes — it never
+// talks to a provider directly and never sees a key.
+//
+// Intended flow: Provider → Model Gateway → Agent → Approved Tools → Results → Town Hall
+// Adding another provider later = add an entry to PROVIDERS (and a normaliser
+// if its catalogue uses a different shape). Agent logic stays untouched.
+//
+// Phase 3A adds the Tool Runner on the same Worker (src/runner.js):
+//   GET  /api/tools      catalog of server-side runner tools + connection status
+//   POST /api/tools/run  run one catalog tool (same-origin, allowlisted hosts,
+//                        rate limited, validated args, structured errors)
+// Phase 3B (M3) adds Python / FFmpeg tools from the separate runner host
+// (src/runner-host.js): RUNNER_HOST_URL + RUNNER_HOST_SECRET, signed requests.
+// The existing gateway routes above are unchanged.
+
+import { listRunnerTools, runRunnerTool, checkRunnerRateLimit, RunnerError } from './runner.js';
+import {
+  BufferError, readBufferConfig, listBufferOrganizations, resolveBufferOrgId, listBufferChannels,
+  listBufferScheduledPosts, createBufferPost, uploadBufferAsset, SCHEDULED_CAP,
+} from './buffer.js';
+
+const PROVIDERS = {
+  openrouter: {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    kind: 'openai-compatible',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    keyEnv: 'OPENROUTER_API_KEY',
+    keyUrl: 'https://openrouter.ai/keys',
+    note: 'One key, many developers’ models. Key stays in Cloudflare as a Worker secret.',
+  },
+};
+
+const MAX_BODY_BYTES = 128 * 1024;
+const UPSTREAM_TIMEOUT_MS = 55000;
+const MODELS_TTL_MS = 10 * 60 * 1000;
+const modelCache = new Map(); // provider id -> { at, payload }
+
+const json = (data, status = 200, extra = {}) => new Response(JSON.stringify(data), {
+  status,
+  headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extra },
+});
+const fail = (status, error, message, more = {}) => json({ ok: false, error, message, ...more }, status);
+const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+
+function keyOf(env, p) {
+  const k = env ? env[p.keyEnv] : '';
+  return typeof k === 'string' ? k.trim() : '';
+}
+
+// ── catalogue normalisation (never hardcodes models; whatever the provider
+//    currently lists is what the Testing Centre sees) ────────────────────────
+function normalizeModel(m, providerId) {
+  const p = m?.pricing || {};
+  const sp = Array.isArray(m?.supported_parameters) ? m.supported_parameters : [];
+  const mods = Array.isArray(m?.architecture?.input_modalities) ? m.architecture.input_modalities : [];
+  const prompt = num(p.prompt), completion = num(p.completion);
+  const name = String(m?.name || m?.id || '');
+  return {
+    provider: providerId,
+    id: String(m?.id || ''),
+    name,
+    vendor: name.includes(':') ? name.split(':')[0].trim() : String(m?.id || '').split('/')[0],
+    free: prompt === 0 && completion === 0,
+    pricing: { prompt, completion, request: num(p.request), image: num(p.image) },
+    contextLength: num(m?.context_length) || null,
+    maxCompletionTokens: num(m?.top_provider?.max_completion_tokens) || null,
+    tools: sp.includes('tools'),
+    structured: sp.includes('structured_outputs') || sp.includes('response_format'),
+    reasoning: sp.includes('reasoning') || sp.includes('include_reasoning') || !!m?.reasoning,
+    vision: mods.includes('image'), audio: mods.includes('audio'), video: mods.includes('video'),
+    created: num(m?.created) || null,
+    description: String(m?.description || '').slice(0, 240),
+  };
+}
+
+function upstreamHeaders(env, p, url, withKey) {
+  const h = { 'HTTP-Referer': url.origin, 'X-Title': 'AI Village Model Gateway' };
+  if (withKey) h.Authorization = `Bearer ${keyOf(env, p)}`;
+  return h;
+}
+
+async function listModels(env, p, url, { fresh = false } = {}) {
+  const cached = modelCache.get(p.id);
+  if (!fresh && cached && Date.now() - cached.at < MODELS_TTL_MS) return { ...cached.payload, cached: true };
+  const key = keyOf(env, p);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  try {
+    const res = await fetch(`${p.baseUrl}/models`, { headers: upstreamHeaders(env, p, url, !!key), signal: ctrl.signal });
+    if (!res.ok) throw new Error(`catalogue request returned ${res.status}`);
+    const data = await res.json();
+    const models = (Array.isArray(data?.data) ? data.data : [])
+      .map((m) => normalizeModel(m, p.id)).filter((m) => m.id)
+      .sort((a, b) => Number(b.free) - Number(a.free) || a.name.localeCompare(b.name));
+    const payload = { ok: true, provider: p.id, source: p.id, fetchedAt: Date.now(), count: models.length, models };
+    modelCache.set(p.id, { at: Date.now(), payload });
+    return payload;
+  } finally { clearTimeout(timer); }
+}
+
+// ── chat request validation: whitelist only harmless generation params ───────
+const CHAT_ROLES = new Set(['system', 'user', 'assistant', 'tool']);
+
+function cleanMessages(input) {
+  if (!Array.isArray(input) || input.length === 0 || input.length > 24) return null;
+  const out = [];
+  for (const m of input) {
+    if (!m || typeof m !== 'object' || !CHAT_ROLES.has(m.role)) return null;
+    if (Array.isArray(m.content)) {
+      const parts = m.content.filter((c) => c && c.type === 'text' && typeof c.text === 'string').map((c) => ({ type: 'text', text: c.text.slice(0, 20000) }));
+      if (!parts.length) return null;
+      out.push({ role: m.role, content: parts });
+      continue;
+    }
+    if (m.content != null && typeof m.content !== 'string') return null;
+    const msg = { role: m.role, content: String(m.content ?? '').slice(0, 20000) };
+    if (m.role === 'tool') {
+      if (typeof m.tool_call_id !== 'string' || !m.tool_call_id) return null;
+      msg.tool_call_id = m.tool_call_id.slice(0, 200);
+    }
+    if (Array.isArray(m.tool_calls)) {
+      const calls = m.tool_calls.slice(0, 8).filter((c) => c && c.id && c.function && typeof c.function.name === 'string');
+      if (calls.length) msg.tool_calls = calls.map((c) => ({ id: String(c.id).slice(0, 200), type: 'function', function: { name: String(c.function.name).slice(0, 80), arguments: typeof c.function.arguments === 'string' ? c.function.arguments.slice(0, 8000) : JSON.stringify(c.function.arguments || {}) } }));
+    }
+    out.push(msg);
+  }
+  return out;
+}
+
+function cleanTools(input) {
+  if (input == null) return undefined;
+  if (!Array.isArray(input) || input.length > 16) return null;
+  const out = [];
+  for (const t of input) {
+    const f = t && t.function;
+    if (!t || t.type !== 'function' || !f || typeof f.name !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(f.name)) return null;
+    out.push({ type: 'function', function: { name: f.name, description: String(f.description || '').slice(0, 1000), parameters: f.parameters && typeof f.parameters === 'object' ? f.parameters : { type: 'object', properties: {} } } });
+  }
+  return out;
+}
+
+function cleanChatBody(body) {
+  if (!body || typeof body !== 'object') return { error: 'Body must be a JSON object.' };
+  const provider = String(body.provider || 'openrouter');
+  const p = PROVIDERS[provider];
+  if (!p) return { error: `Unknown provider "${provider}".` };
+  const model = typeof body.model === 'string' ? body.model.trim() : '';
+  if (!model || model.length > 200) return { error: 'A model ID is required.' };
+  const messages = cleanMessages(body.messages);
+  if (!messages) return { error: 'messages must be a non-empty list of chat messages (max 24).' };
+  const tools = cleanTools(body.tools);
+  if (tools === null) return { error: 'tools must be a list of function definitions (max 16).' };
+  const payload = { model, messages, usage: { include: true } };
+  if (tools && tools.length) payload.tools = tools;
+  if (typeof body.tool_choice === 'string' && ['auto', 'none', 'required'].includes(body.tool_choice)) payload.tool_choice = body.tool_choice;
+  if (Number.isFinite(Number(body.temperature))) payload.temperature = Math.max(0, Math.min(2, Number(body.temperature)));
+  if (Number.isFinite(Number(body.top_p))) payload.top_p = Math.max(0, Math.min(1, Number(body.top_p)));
+  if (Number.isFinite(Number(body.max_tokens))) payload.max_tokens = Math.max(1, Math.min(4096, Math.round(Number(body.max_tokens))));
+  const rf = body.response_format;
+  if (rf && typeof rf === 'object') {
+    if (rf.type === 'json_object') payload.response_format = { type: 'json_object' };
+    else if (rf.type === 'json_schema' && rf.json_schema && typeof rf.json_schema === 'object') {
+      payload.response_format = { type: 'json_schema', json_schema: { name: String(rf.json_schema.name || 'result').slice(0, 64), strict: !!rf.json_schema.strict, schema: rf.json_schema.schema && typeof rf.json_schema.schema === 'object' ? rf.json_schema.schema : { type: 'object' } } };
+    }
+  }
+  if (Number.isInteger(body.seed)) payload.seed = body.seed;
+  return { provider, p, payload };
+}
+
+async function handleChat(request, env, url) {
+  const origin = request.headers.get('Origin');
+  if (origin && origin !== url.origin) return fail(403, 'forbidden_origin', 'Cross-origin requests are not allowed.');
+  const declared = Number(request.headers.get('Content-Length') || 0);
+  if (declared > MAX_BODY_BYTES) return fail(413, 'too_large', 'Request body is too large.');
+  const raw = await request.text();
+  if (raw.length > MAX_BODY_BYTES) return fail(413, 'too_large', 'Request body is too large.');
+  let body;
+  try { body = JSON.parse(raw); } catch { return fail(400, 'bad_json', 'Request body must be valid JSON.'); }
+  const parsed = cleanChatBody(body);
+  if (parsed.error) return fail(400, 'bad_request', parsed.error);
+  const { p, payload } = parsed;
+  if (!keyOf(env, p)) return fail(503, 'not_configured', `${p.label} is not connected yet: add the ${p.keyEnv} secret to this Worker in Cloudflare (Settings → Variables and Secrets), then redeploy.`, { provider: p.id, keyEnv: p.keyEnv });
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), UPSTREAM_TIMEOUT_MS);
+  const started = Date.now();
+  try {
+    const res = await fetch(`${p.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...upstreamHeaders(env, p, url, true) },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    const ms = Date.now() - started;
+    const text = await res.text();
+    if (!res.ok) {
+      let message = ''; let retryAfter = null;
+      try { const j = JSON.parse(text); message = String(j?.error?.message || j?.message || '').slice(0, 400); } catch { message = text.slice(0, 200); }
+      const ra = Number(res.headers.get('Retry-After'));
+      if (Number.isFinite(ra) && ra > 0) retryAfter = ra;
+      if (res.status === 401 || res.status === 403) return fail(502, 'provider_auth', `${p.label} rejected the Worker secret ${p.keyEnv} (${res.status}). Check the key in Cloudflare.`);
+      if (res.status === 402) return fail(502, 'provider_credit', `${p.label} says the account has insufficient credits (402).`);
+      if (res.status === 429) return fail(429, 'rate_limited', message || `${p.label} rate limit reached — wait a moment and retry.`, { retryAfter, provider: p.id });
+      return fail(502, 'upstream_error', message || `${p.label} returned ${res.status}.`, { upstreamStatus: res.status, provider: p.id });
+    }
+    let data;
+    try { data = JSON.parse(text); } catch { return fail(502, 'upstream_bad_json', `${p.label} returned a response that was not JSON.`); }
+    return json({ ok: true, provider: p.id, model: payload.model, ms, data });
+  } catch (err) {
+    if (err && err.name === 'AbortError') return fail(504, 'upstream_timeout', `${p.label} took too long to answer (${Math.round(UPSTREAM_TIMEOUT_MS / 1000)}s).`);
+    return fail(502, 'upstream_unreachable', `Could not reach ${p.label}. (${String(err?.message || err).slice(0, 200)})`);
+  } finally { clearTimeout(timer); }
+}
+
+// ── Tool Runner (Phase 3A): catalog + same-origin execution ─────────────────
+const RUN_BODY_BYTES = 24 * 1024;
+
+async function handleToolCatalog(env, url) {
+  try {
+    const { tools, info } = await listRunnerTools(env);
+    return json({
+      ok: true, tools,
+      info: {
+        httpAllowConfigured: info.httpAllowConfigured, httpHosts: info.httpHosts, mcpServers: info.mcpServers,
+        runnerHostConfigured: info.runnerHostConfigured === true, runnerHostOnline: info.runnerHostOnline === true, runnerHostTools: info.runnerHostTools || 0,
+      },
+    });
+  } catch (err) {
+    return fail(502, 'runner_error', `Could not build the tool catalog. (${String(err?.message || err).slice(0, 200)})`);
+  }
+}
+
+async function handleToolRun(request, env, url) {
+  const origin = request.headers.get('Origin');
+  if (origin && origin !== url.origin) return fail(403, 'forbidden_origin', 'Cross-origin requests are not allowed.');
+  const declared = Number(request.headers.get('Content-Length') || 0);
+  if (declared > RUN_BODY_BYTES) return fail(413, 'too_large', 'Request body is too large.');
+  const raw = await request.text();
+  if (raw.length > RUN_BODY_BYTES) return fail(413, 'too_large', 'Request body is too large.');
+  let body;
+  try { body = JSON.parse(raw); } catch { return fail(400, 'bad_json', 'Request body must be valid JSON.'); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(400, 'bad_request', 'Body must be a JSON object like { "toolId": "http.fetch", "args": { … } }.');
+  const toolId = typeof body.toolId === 'string' ? body.toolId.trim() : '';
+  if (!toolId || toolId.length > 64) return fail(400, 'bad_request', 'toolId is required.');
+  const args = body.args ?? {};
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return fail(400, 'bad_request', 'args must be a JSON object.');
+  const limited = checkRunnerRateLimit();
+  if (!limited.ok) return json({ ok: false, error: limited.code, message: limited.message, retryAfter: limited.retryAfter }, 429, { 'Retry-After': String(limited.retryAfter) });
+  const started = Date.now();
+  try {
+    const out = await runRunnerTool(env, toolId, args);
+    return json({ ok: true, toolId, runtime: out.runtime, ms: Date.now() - started, result: out.result });
+  } catch (err) {
+    if (err instanceof RunnerError) return fail(err.status || 502, err.code, err.message);
+    return fail(502, 'runner_error', `The tool runner failed. (${String(err?.message || err).slice(0, 200)})`);
+  }
+}
+
+// ── Buffer (Phase 4): publishing house, server-side only ────────────────────
+// The Buffer API key is a Worker secret (BUFFER_API_KEY, optional BUFFER_ORG_ID).
+// Nothing here ever returns the key; errors are fixed codes and messages.
+const BUFFER_POST_BYTES = 64 * 1024;
+const BUFFER_UPLOAD_BYTES = 5 * 1024 * 1024; // request JSON cap around a 3 MB file
+const bufferCalls = []; // tiny in-isolate rate window: 40 Buffer calls/minute
+function bufferRateOk(now = Date.now()) {
+  while (bufferCalls.length && now - bufferCalls[0] > 60000) bufferCalls.shift();
+  if (bufferCalls.length >= 40) return { ok: false, retryAfter: Math.max(1, Math.ceil((60000 - (now - bufferCalls[0])) / 1000)) };
+  bufferCalls.push(now);
+  return { ok: true };
+}
+function bufferFail(err) {
+  if (err instanceof BufferError) return json({ ok: false, error: err.code, message: err.message, ...(err.extra || {}) }, err.status || 502);
+  return fail(502, 'buffer_error', `The Buffer integration failed. (${String(err?.message || err).slice(0, 200)})`);
+}
+async function readJsonBody(request, cap) {
+  const declared = Number(request.headers.get('Content-Length') || 0);
+  if (declared > cap) return { error: fail(413, 'too_large', 'Request body is too large.') };
+  const raw = await request.text();
+  if (raw.length > cap) return { error: fail(413, 'too_large', 'Request body is too large.') };
+  try { const body = JSON.parse(raw || '{}'); if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: fail(400, 'bad_request', 'Body must be a JSON object.') }; return { body }; }
+  catch { return { error: fail(400, 'bad_json', 'Request body must be valid JSON.') }; }
+}
+async function handleBuffer(request, env, url) {
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+  if (path === '/api/buffer/status') {
+    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');
+    const cfg = readBufferConfig(env);
+    if (!cfg.configured) return json({ ok: true, configured: false, orgConfigured: false, organizations: [], scheduledCap: SCHEDULED_CAP });
+    try {
+      const organizations = cfg.orgId ? [] : await listBufferOrganizations(env);
+      return json({ ok: true, configured: true, orgConfigured: !!cfg.orgId, organizations, scheduledCap: SCHEDULED_CAP });
+    } catch (err) { return bufferFail(err); }
+  }
+  if (path === '/api/buffer/channels' || path === '/api/buffer/scheduled') {
+    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');
+    const lim = bufferRateOk();
+    if (!lim.ok) return json({ ok: false, error: 'rate_limited', message: 'Too many Buffer calls — wait a moment.' }, 429, { 'Retry-After': String(lim.retryAfter) });
+    const organizationId = url.searchParams.get('organizationId') || undefined;
+    try {
+      if (path === '/api/buffer/channels') {
+        const r = await listBufferChannels(env, { organizationId });
+        return json({ ok: true, organizationId: r.organizationId, channels: r.channels, scheduledCap: SCHEDULED_CAP });
+      }
+      const r = await listBufferScheduledPosts(env, { organizationId });
+      return json({ ok: true, organizationId: r.organizationId, posts: r.posts, perChannel: r.perChannel, scheduledCap: SCHEDULED_CAP });
+    } catch (err) { return bufferFail(err); }
+  }
+  // Mutations require a same-origin POST.
+  if (path === '/api/buffer/posts' || path === '/api/buffer/upload') {
+    if (method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.');
+    const origin = request.headers.get('Origin');
+    if (origin && origin !== url.origin) return fail(403, 'forbidden_origin', 'Cross-origin requests are not allowed.');
+    const lim = bufferRateOk();
+    if (!lim.ok) return json({ ok: false, error: 'rate_limited', message: 'Too many Buffer calls — wait a moment.' }, 429, { 'Retry-After': String(lim.retryAfter) });
+    const { body, error } = await readJsonBody(request, path === '/api/buffer/upload' ? BUFFER_UPLOAD_BYTES : BUFFER_POST_BYTES);
+    if (error) return error;
+    try {
+      if (path === '/api/buffer/upload') {
+        const org = body.organizationId || (await resolveBufferOrgId(env)).organizationId;
+        const r = await uploadBufferAsset(env, { organizationId: org, filename: body.filename, base64: body.base64 });
+        return json(r);
+      }
+      const mode = ['draft', 'queue', 'custom'].includes(body.mode) ? body.mode : 'draft';
+      // Scheduled posts count against Buffer Free's 10-per-channel cap.
+      if (mode !== 'draft') {
+        const org = body.organizationId || (await resolveBufferOrgId(env)).organizationId;
+        const sched = await listBufferScheduledPosts(env, { organizationId: org });
+        if ((sched.perChannel[String(body.channelId || '')] || 0) >= SCHEDULED_CAP) {
+          return json({ ok: false, error: 'buffer_scheduled_limit', message: `This channel already has ${SCHEDULED_CAP} scheduled posts (Buffer Free limit).`, scheduledCap: SCHEDULED_CAP }, 409);
+        }
+      }
+      const r = await createBufferPost(env, { ...body, mode });
+      return json(r);
+    } catch (err) { return bufferFail(err); }
+  }
+  return fail(404, 'not_found', 'Unknown API route.');
+}
+
+async function handleApi(request, env, url) {
+  const path = url.pathname;
+  if (path.startsWith('/api/buffer/')) return handleBuffer(request, env, url);
+  const method = request.method.toUpperCase();
+  if (path === '/api/health') {
+    return json({ ok: true, note: 'Village simulation runs in the browser; this endpoint is a placeholder for future agent API keys.', gateway: true });
+  }
+  if (path === '/api/providers') {
+    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');
+    const providers = Object.values(PROVIDERS).map((p) => ({
+      id: p.id, label: p.label, kind: p.kind, keyEnv: p.keyEnv, keyUrl: p.keyUrl, note: p.note,
+      configured: !!keyOf(env, p),
+      // Catalogue discovery works without a key when the provider allows it.
+      catalogue: true,
+    }));
+    return json({ ok: true, providers });
+  }
+  if (path === '/api/models') {
+    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');
+    const p = PROVIDERS[url.searchParams.get('provider') || 'openrouter'];
+    if (!p) return fail(400, 'unknown_provider', 'Unknown provider.');
+    try {
+      const payload = await listModels(env, p, url, { fresh: url.searchParams.get('fresh') === '1' });
+      return json(payload);
+    } catch (err) {
+      return fail(502, 'catalogue_unavailable', `Could not load the ${p.label} model catalogue (${String(err?.message || err).slice(0, 160)}).`);
+    }
+  }
+  if (path === '/api/chat') {
+    if (method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.');
+    return handleChat(request, env, url);
+  }
+  if (path === '/api/tools') {
+    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');
+    return handleToolCatalog(env, url);
+  }
+  if (path === '/api/tools/run') {
+    if (method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.');
+    return handleToolRun(request, env, url);
+  }
+  return fail(404, 'not_found', 'Unknown API route.');
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith('/api/')) return handleApi(request, env, url);
+    const res = await env.ASSETS.fetch(request);
+    if (res.status === 404) {
+      const idx = await env.ASSETS.fetch(new Request(new URL('/index.html', url.origin)));
+      return idx;
+    }
+    return res;
+  },
+};
+
+// Exported for local tests only (the Worker entry ignores these).
+export const __test = { normalizeModel, cleanChatBody, cleanMessages, cleanTools, PROVIDERS };
