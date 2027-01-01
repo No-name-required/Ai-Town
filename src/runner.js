@@ -25,7 +25,7 @@
 //                it; the host's /v1/manifest supplies the py.* / ffmpeg.* tools.
 //                No host configured = those ids answer 503 runner_host_not_configured.
 
-import { listHostTools, getHostToolState, callHostTool, RunnerHostError, HOST_MANIFEST_TIMEOUT_MS } from './runner-host.js';
+import { listHostTools, getHostToolState, callHostTool, readRunnerHostConfig, RunnerHostError, HOST_MANIFEST_TIMEOUT_MS } from './runner-host.js';
 
 export const HTTP_FETCH_ID = 'http.fetch';
 export const MCP_PROTOCOL = '2025-03-26';
