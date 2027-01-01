@@ -362,7 +362,7 @@ try {
   });
 } finally { globalThis.fetch = realFetch; }
 
-// ── 5. real Buffer API (opt-in, read-only; never creates a post) ──────────────
+// ── 5. real Buffer API (opt-in, read-only; never creates a post) ─────────────
 if (process.env.BUFFER_LIVE === '1' && process.env.BUFFER_API_KEY) {
   console.log('REAL  Buffer live check enabled (read-only: status + channels + scheduled count).');
   await ta('REAL buffer: status, channels and scheduled count load with the real API key', async () => {
