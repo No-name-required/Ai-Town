@@ -297,7 +297,7 @@ await ta('buffer: upload rejects bad extension, bad base64, oversize, and non-20
   const f = mockFetch(() => resp(201, { id: 'a' }));
   await assert.rejects(() => B.uploadBufferAsset({ BUFFER_API_KEY: KEY, BUFFER_ORG_ID: 'o' }, { filename: 'evil.exe', base64: 'AAAA' }, f), (e) => e.code === 'buffer_invalid_input');
   await assert.rejects(() => B.uploadBufferAsset({ BUFFER_API_KEY: KEY, BUFFER_ORG_ID: 'o' }, { filename: 'a.mp4', base64: 'not base64!!' }, f), (e) => e.code === 'buffer_invalid_input');
-  await assert.rejects(() => B.uploadBufferAsset({ BUFFER_API_KEY: KEY, BUFFER_ORG_ID: 'o' }, { filename: 'a.mp4', base64: Buffer.alloc(3 * 1024 * 1024 + 10).toString('base64') }, f), (e) => e.code === 'buffer_invalid_input');
+  await assert.rejects(() => B.uploadBufferAsset({ BUFFER_API_KEY: KEY, BUFFER_ORG_ID: 'o' }, { filename: 'a.mp4', base64: Buffer.alloc(B.MAX_UPLOAD_BYTES + 10).toString('base64') }, f), (e) => e.code === 'buffer_invalid_input');
   assert.equal(f.calls.length, 0);
   const forbid = mockFetch(() => resp(403, { message: 'missing scope' }));
   await assert.rejects(() => B.uploadBufferAsset({ BUFFER_API_KEY: KEY, BUFFER_ORG_ID: 'o' }, { filename: 'a.png', base64: 'AAAA' }, forbid), (e) => e.code === 'buffer_unauthorized');
