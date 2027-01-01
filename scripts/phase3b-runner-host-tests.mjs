@@ -166,7 +166,7 @@ titleNow = '2. manifest';
   check('UNIT', 'manifest with media lists py.script + ffmpeg.probe + ffmpeg.transcode', mm.tools?.length === 3 && mm.tools[0].id === 'py.script' && !!probe && !!transcode, mm.tools?.map((t) => t.id).join(','));
   check('UNIT', 'FFmpeg tools declare runtime runner-ffmpeg, approval ask, and a Worker-compatible schema', [probe, transcode].every((t) => t?.runtime === 'runner-ffmpeg' && t?.approval === 'ask' && t?.inputSchema?.type === 'object' && Array.isArray(t?.inputSchema?.required)) && JSON.stringify(probe?.inputSchema?.required) === JSON.stringify(['media']) && JSON.stringify(transcode?.inputSchema?.required) === JSON.stringify(['media', 'preset']), JSON.stringify(probe?.inputSchema?.required));
   check('UNIT', 'ffmpeg.probe media enum contains only the allowlisted ids', JSON.stringify(probe?.inputSchema?.properties?.media?.enum) === JSON.stringify(['clip', 'tone']), JSON.stringify(probe?.inputSchema?.properties?.media?.enum));
-  check('UNIT', 'ffmpeg.transcode presets are exactly mp4-720p, mp3-128k, gif-480', JSON.stringify(transcode?.inputSchema?.properties?.preset?.enum) === JSON.stringify(MEDIA_PRESET_IDS) && MEDIA_PRESET_IDS.join(',') === 'mp4-720p,mp3-128k,gif-480', MEDIA_PRESET_IDS.join(','));
+  check('UNIT', 'ffmpeg.transcode presets are exactly mp4-720p, mp3-128k, gif-480, vertical-9x16', JSON.stringify(transcode?.inputSchema?.properties?.preset?.enum) === JSON.stringify(MEDIA_PRESET_IDS) && MEDIA_PRESET_IDS.join(',') === 'mp4-720p,mp3-128k,gif-480,vertical-9x16', MEDIA_PRESET_IDS.join(','));
   check('UNIT', 'FFmpeg manifest leaks no media URL, secret or host path', !/https?:\/\/|media\.example|secret|password|\/app|\/home|\/tmp/i.test(JSON.stringify(mm)), '');
   check('UNIT', 'transcode output cap keeps base64 + envelope under the 256 KB stdout cap', Math.ceil(MAX_MEDIA_OUTPUT_BYTES / 3) * 4 + 2048 < 256 * 1024 && MAX_MEDIA_OUTPUT_BYTES === 160 * 1024, `${MAX_MEDIA_OUTPUT_BYTES} B binary → ${Math.ceil(MAX_MEDIA_OUTPUT_BYTES / 3) * 4} B base64`);
 
@@ -193,7 +193,9 @@ titleNow = '2. manifest';
     [{ media: 'clip', preset: 'mp4-4k' }, `"preset" must be one of: ${MEDIA_PRESET_IDS.join(', ')}`],
     [{ media: 'clip', preset: 'mp4-720p', filter: '-vf x' }, 'Unknown argument "filter"'],
     [{ media: 'clip', preset: 1080 }, 'must be text'],
+    [{ media: 'clip', preset: 'mp4-720p', startSec: 5 }, 'Unknown argument \"startSec\"'],
   ];
+  check('UNIT', 'vertical-9x16 accepts a whole-second startSec and rejects bad offsets', validateTranscodeArgs({ media: 'clip', preset: 'vertical-9x16', startSec: 0 }, allow).length === 0 && validateTranscodeArgs({ media: 'clip', preset: 'vertical-9x16', startSec: 90 }, allow).length === 0 && validateTranscodeArgs({ media: 'clip', preset: 'vertical-9x16', startSec: 1.5 }, allow).some((x) => x.includes('whole number')) && validateTranscodeArgs({ media: 'clip', preset: 'vertical-9x16', startSec: -1 }, allow).some((x) => x.includes('between 0 and')) && validateTranscodeArgs({ media: 'clip', preset: 'vertical-9x16', startSec: 4000 }, allow).some((x) => x.includes('between 0 and')) && validateTranscodeArgs({ media: 'clip', preset: 'vertical-9x16', startSec: '5' }, allow).some((x) => x.includes('whole number')), '');
   for (const [args, needle] of badTranscode) {
     const e = validateTranscodeArgs(args, allow);
     check('UNIT', `invalid ffmpeg.transcode args rejected (${needle})`, e.length > 0 && e.join('; ').includes(needle), e.join('; ') || 'accepted');
