@@ -52,7 +52,7 @@ function withClipSource(clip, item, startSec) {
 
 export async function stepHustle(state, io = {}, now = new Date()) {
   let s = H.normHustleState(state);
-  const action = H.nextAction(s);
+  const action = H.nextAction(s, now);
   const type = action.type;
   const itemId = action.itemId || null;
   const done = (extra) => ({ state: s, action: type, itemId, ok: true, ...extra });
@@ -149,6 +149,22 @@ export async function stepHustle(state, io = {}, now = new Date()) {
     return { state: s, action: type, itemId, ok: true, note: 'Retrying the channels that failed.' };
   }
 
+  // ── Poster: Buffer's 10 slots per channel are full → ask Buffer once every
+  //    24 h whether a slot has freed up; when one is, the Poster fills it next.
+  if (type === 'check_queue') {
+    if (!H.queueRecheckDue(s, now)) {
+      const a = H.nextAction(s, now);
+      return { state: s, action: type, itemId, ok: true, done: true, note: a.detail || '' };
+    }
+    const res = await call(io.queueStatus, 'queueStatus', {});
+    if (!res.ok) {
+      const f = H.failQueueCheck(s, res.error || res.message || 'The Buffer queue check failed.', now);
+      return { state: f.state, action: type, itemId, ok: false, done: true, error: f.error, retry: true, note: `Could not check Buffer’s queue: ${f.error} — trying again in 1 h.` };
+    }
+    const rec = H.recordQueueCheck(s, res, now);
+    return { state: rec.state, action: type, itemId, ok: true, note: rec.note, free: rec.free };
+  }
+
   // ── Poster: upload the clip once, then schedule one post per channel
   if (type === 'post') {
     const item = H.findItem(s, itemId);
@@ -187,6 +203,14 @@ export async function stepHustle(state, io = {}, now = new Date()) {
     for (const p of began.pending) {
       const r = await call(io.createPost, 'createPost', { platform: p.platform, channelId: p.channelId, assetId, text, mode: SCHEDULE_MODE });
       const ok = r.ok === true && r.post && r.post.id;
+      // Buffer said the channel's 10 slots are full: this is not a failure — the
+      // Manager waits 24 h and checks for a free slot before filling it.
+      const limit = !ok && (r.code === 'buffer_scheduled_limit' || r.queueFull === true);
+      if (limit) {
+        s = H.recordChannelLimit(s, p.channelId, now).state;
+        results.push({ platform: p.platform, ok: false, queueFull: true });
+        continue;
+      }
       const rec = H.recordPost(s, itemId, ok
         ? { platform: p.platform, channelId: p.channelId, postId: r.post.id, status: r.post.status || 'scheduled', dueAt: r.post.dueAt || null }
         : { platform: p.platform, channelId: p.channelId, status: 'failed', error: r.error || r.message || 'Buffer refused the post.' }, now);
@@ -196,6 +220,14 @@ export async function stepHustle(state, io = {}, now = new Date()) {
     }
     const after = H.findItem(s, itemId);
     const okCount = results.filter((x) => x.ok).length;
+    const fullCount = results.filter((x) => x.queueFull).length;
+    if (okCount === 0 && fullCount > 0) {
+      return {
+        state: s, action: type, itemId, ok: false, queueFull: true, retry: true, results,
+        error: `Buffer’s queue is full (${H.SCHEDULED_CAP} scheduled posts per channel) — the crew will check again in 24 h and fill the next free slot.`,
+        note: `Buffer queue full on ${fullCount} channel(s) — waiting for a free slot.`,
+      };
+    }
     return {
       state: s, action: type, itemId, ok: okCount > 0, results,
       error: okCount === began.pending.length ? null : results.filter((x) => !x.ok).map((x) => `${x.platform}: ${x.error || 'failed'}`).join('; '),
@@ -210,7 +242,8 @@ export async function stepHustle(state, io = {}, now = new Date()) {
     wait: action.detail,
     blocked: action.detail,
   };
-  return { state: s, action: type, itemId, ok: type !== 'blocked', done: true, note: notes[type] || action.detail || '' };
+  const waiting = action.queueFull === true ? { queueFull: true, nextCheckAt: action.nextCheckAt || null } : {};
+  return { state: s, action: type, itemId, ok: type !== 'blocked', done: true, note: notes[type] || action.detail || '', ...waiting };
 }
 
 // Repeat stepHustle until the crew stops for the user or the step budget runs out.
