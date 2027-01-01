@@ -51,7 +51,7 @@ export function HustleModal({ onClose }) {
   const [state, setState] = useState(() => loadHustle());
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
-  const [auto, setAuto] = useState(false);
+  const [auto, setAuto] = useState(true);
   const [title, setTitle] = useState('');
   const [channels, setChannels] = useState([]);
   const [services, setServices] = useState({ youtube: null, buffer: null, error: null });
@@ -92,14 +92,17 @@ export function HustleModal({ onClose }) {
     }
   };
 
-  // Optional auto mode: while this window is open, check every 20 s.
+  // Auto mode: while this window is open, check every 20 s. A full Buffer queue
+  // is only re-checked when the Manager says the 24 h wait is over (check_queue).
   useEffect(() => {
     if (!auto) return undefined;
-    const id = setInterval(() => {
+    const tick = () => {
       const a = H.nextAction(stateRef.current);
       if (a.type !== 'idle' && a.type !== 'await_approval' && a.type !== 'blocked' && a.type !== 'wait') runOnce(true);
-    }, AUTO_EVERY_MS);
-    return () => clearInterval(id);
+    };
+    const first = setTimeout(tick, 800);
+    const id = setInterval(tick, AUTO_EVERY_MS);
+    return () => { clearTimeout(first); clearInterval(id); };
   }, [auto]);
 
   const addTask = () => {
@@ -150,6 +153,7 @@ export function HustleModal({ onClose }) {
   };
 
   const crew = H.crewStatus(state);
+  const queueNextAt = H.queueNextCheckAt(state);
   const report = H.managerReport(state);
   const items = state.items || [];
   const history = (state.history || []).slice(-12).reverse();
@@ -165,7 +169,7 @@ export function HustleModal({ onClose }) {
         <div style={S.row}>
           <span style={{ ...S.muted, color: services.youtube === false ? '#a33' : undefined }}>YouTube key: {services.youtube === null ? 'checking…' : services.youtube ? 'configured ✓' : 'not configured ✗'}</span>
           <span style={{ ...S.muted, color: services.buffer === false ? '#a33' : undefined }}>Buffer: {services.buffer === null ? 'checking…' : services.buffer ? 'configured ✓' : 'not configured ✗'}</span>
-          <span style={S.muted}>Schedule mode: Buffer queue (next free slot)</span>
+          <span style={S.muted}>Schedule mode: Buffer queue (next free slot) · when all {H.SCHEDULED_CAP} slots are full, checks Buffer once every 24 h and fills the next free slot</span>
         </div>
 
         <div style={S.grid}>
@@ -202,6 +206,23 @@ export function HustleModal({ onClose }) {
           <div style={{ ...S.row, marginTop: 8 }}>
             <button type="button" className="btn small" onClick={loadChannels} disabled={busy}>Load channels from Buffer</button>
             <span style={S.muted}>The Poster posts to the channel picked here for each platform. Buffer Free allows {H.SCHEDULED_CAP} scheduled posts per channel.</span>
+          </div>
+          <div style={{ ...S.row, marginTop: 8 }}>
+            {H.PLATFORMS.filter((p) => state.channels?.[p]).map((p) => {
+              const used = H.channelScheduled(state, state.channels[p]);
+              const cap = state.bufferQueue?.cap || H.SCHEDULED_CAP;
+              const full = used >= cap;
+              return (
+                <span key={p} style={{ ...S.muted, color: full ? '#a33' : '#1f7a3d' }}>
+                  {H.PLATFORM_LABEL[p]}: {used}/{cap} slots{full ? ' · full' : ''}
+                </span>
+              );
+            })}
+            <span style={S.muted}>
+              Queue check: {state.bufferQueue?.checkedAt ? String(state.bufferQueue.checkedAt).slice(0, 16).replace('T', ' ') + ' UTC' : 'never'}
+              {queueNextAt ? ` · next ${String(queueNextAt).slice(0, 16).replace('T', ' ')} UTC` : ''}
+              {state.bufferQueue?.error ? ` · ⚠️ ${state.bufferQueue.error}` : ''}
+            </span>
           </div>
           <div style={{ ...S.row, marginTop: 8 }}>
             {H.PLATFORMS.map((p) => (
@@ -285,7 +306,7 @@ export function HustleModal({ onClose }) {
           {!history.length && <p className="muted small">Nothing logged yet.</p>}
           {history.map((h) => <div key={h.id || `${h.at}-${h.text}`} style={S.muted}>{String(h.at || '').slice(0, 16).replace('T', ' ')} · {h.kind} · {h.text}</div>)}
         </div>
-        <p className="muted small">Saved separately on this device as “ai-hustle-v1” — the AI Village save is untouched. The crew only runs while this window is open and the tab is awake.</p>
+        <p className="muted small">Saved separately on this device as “ai-hustle-v1” — the AI Village save is untouched. The crew only runs while this window is open and the tab is awake; after the 24 h wait is over, the next auto check (or “Run next step”) looks for a free Buffer slot.</p>
       </section>
     </div>
   );
