@@ -1,0 +1,348 @@
+import React, { useState } from 'react';
+import {
+  HOUSES, STAGES, STAGE_LABEL, PLATFORMS, TEXT_LIMITS, MAX_HASHTAGS, SCHEDULED_CAP, QC_ITEMS,
+  SURAH_NAMES, surahName, surahAyahs, referenceOf, newProject, confirmPassage, setDraft, setProduction, attachAsset,
+  setQcManual, recordQc, requestApproval, decideApproval, setSourcePermission, addSource, canSchedule, recordPost,
+  setBufferChannels, scheduledCount, runAutoQc, checkWriting, validateSource, validatePassage,
+} from './channel.js';
+
+async function api(path, init = {}) {
+  const res = await fetch(path, { ...init, headers: { Accept: 'application/json', ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...(init.headers || {}) } });
+  const text = await res.text();
+  let json = null; try { json = JSON.parse(text); } catch {}
+  return { status: res.status, json, ok: res.ok && json?.ok !== false };
+}
+
+const S = { section: { border: '2px dashed var(--line)', borderRadius: 14, padding: 12, marginTop: 12 }, row: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }, muted: { color: 'var(--muted)', fontWeight: 700, fontSize: 12 } };
+const Field = ({ label, children }) => <label>{label}{children}</label>;
+
+// ── Buffer tab ───────────────────────────────────────────────────────────────
+function BufferTab({ channel, onChange }) {
+  const [status, setStatus] = useState(null);
+  const [sched, setSched] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const buf = channel.buffer || {};
+
+  async function refresh() {
+    setBusy(true); setMsg('');
+    try {
+      const st = await api('api/buffer/status');
+      if (!st.ok) { setMsg(`${st.json?.error || 'error'}: ${st.json?.message || ''}`); setStatus({ configured: false }); return; }
+      setStatus(st.json);
+      if (st.json.configured) {
+        const ch = await api('api/buffer/channels' + (channel.buffer?.orgId ? `?organizationId=${encodeURIComponent(channel.buffer.orgId)}` : ''));
+        if (ch.ok) onChange(setBufferChannels(channel, ch.json.channels, { organizationId: ch.json.organizationId }));
+        else setMsg(`${ch.json?.error || 'error'}: ${ch.json?.message || ''}`);
+        const sc = await api('api/buffer/scheduled' + (channel.buffer?.orgId ? `?organizationId=${encodeURIComponent(channel.buffer.orgId)}` : ''));
+        if (sc.ok) setSched(sc.json);
+      }
+    } catch (e) { setMsg(String(e?.message || e)); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <div>
+      <p className="muted small">Publishing House connects to Buffer’s current GraphQL API (api.buffer.com). The Buffer API key is a Worker secret (<code>BUFFER_API_KEY</code>) — it is never shown here or stored in this village.</p>
+      <div style={S.row}>
+        <button type="button" className="btn small" disabled={busy} onClick={refresh}>{busy ? 'Checking…' : 'Check Buffer'}</button>
+        {status && <span style={S.muted}>{status.configured ? 'Buffer is connected' : 'Buffer is not connected yet'}</span>}
+      </div>
+      {msg && <p className="muted small">⚠️ {msg}</p>}
+      {status && !status.configured && (
+        <p className="muted small">To connect: create an API key in Buffer (Settings → API, with the assets:write scope), then add it in Cloudflare as the Worker secret <code>BUFFER_API_KEY</code>. Optionally set <code>BUFFER_ORG_ID</code> when your account has more than one organization.</p>
+      )}
+      {status?.configured && (status.organizations || []).length > 1 && !status.orgConfigured && (
+        <div style={S.section}><p className="muted small">This account has {status.organizations.length} organizations. Set <code>BUFFER_ORG_ID</code> in Cloudflare to one of: {status.organizations.map(o => o.id).join(', ')}.</p></div>
+      )}
+      <h4 style={{ marginTop: 14 }}>Connected channels ({buf.channels?.length || 0})</h4>
+      {!(buf.channels || []).length && <p className="muted small">No channels loaded yet. Press “Check Buffer”.</p>}
+      {(buf.channels || []).map(c => (
+        <div key={c.id} style={{ ...S.section, marginTop: 8 }}>
+          <b>{c.service === 'instagram' ? '📸' : c.service === 'tiktok' ? '🎵' : c.service === 'pinterest' ? '📌' : '🔗'} {c.displayName || c.name}</b>
+          <span style={S.muted}> · {c.service} · {c.supported ? 'supported' : 'not used in Phase 4'}{c.isQueuePaused ? ' · queue paused' : ''}</span>
+          <div style={S.muted}>Scheduled now: {sched?.perChannel?.[c.id] ?? scheduledCount(channel, c.id)} / {SCHEDULED_CAP} (Buffer Free)</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ── Discovery tab: record a source and open a project ────────────────────────
+function DiscoveryTab({ channel, onChange, onOpen }) {
+  const [f, setF] = useState({ title: '', reciter: '', url: '', surah: 1, ayahFrom: 1, ayahTo: 1, permission: 'pending', permissionNote: '', attribution: '' });
+  const [err, setErr] = useState([]);
+  const set = (k, v) => setF(x => ({ ...x, [k]: v }));
+  const max = surahAyahs(Number(f.surah));
+  function submit(e) {
+    e.preventDefault();
+    const src = { title: f.title, reciter: f.reciter, url: f.url, surah: Number(f.surah), ayahFrom: Number(f.ayahFrom), ayahTo: Number(f.ayahTo), permission: f.permission, permissionNote: f.permissionNote, attribution: f.attribution, foundBy: 'Discovery House' };
+    const v = validateSource(src);
+    if (!v.ok) { setErr(v.errors); return; }
+    setErr([]);
+    const r = newProject(channel, { title: f.title, source: src });
+    if (!r.ok) { setErr(r.errors); return; }
+    onChange(r.state);
+    onOpen(r.project.id);
+  }
+  return (
+    <form onSubmit={submit}>
+      <p className="muted small">Discovery House records a candidate recitation. A project can be opened while permission is pending, but Production cannot start until you record the source as <b>allowed</b> with a note saying how permission was obtained.</p>
+      <div style={S.row}>
+        <Field label="Title"><input value={f.title} onChange={e => set('title', e.target.value)} placeholder="e.g. Surah Ar-Rahman 1–13" /></Field>
+        <Field label="Reciter"><input value={f.reciter} onChange={e => set('reciter', e.target.value)} placeholder="Reciter name" /></Field>
+      </div>
+      <Field label="Source URL (public https link to the audio/video file)"><input value={f.url} onChange={e => set('url', e.target.value)} placeholder="https://…/recitation.mp4" /></Field>
+      <div style={S.row}>
+        <Field label="Surah"><select value={f.surah} onChange={e => set('surah', Number(e.target.value))}>{SURAH_NAMES.map((n, i) => <option key={n} value={i + 1}>{i + 1}. {n} ({surahAyahs(i + 1)} ayahs)</option>)}</select></Field>
+        <Field label="From ayah"><input type="number" min="1" max={max} value={f.ayahFrom} onChange={e => set('ayahFrom', Number(e.target.value))} style={{ width: 80 }} /></Field>
+        <Field label="To ayah"><input type="number" min="1" max={max} value={f.ayahTo} onChange={e => set('ayahTo', Number(e.target.value))} style={{ width: 80 }} /></Field>
+      </div>
+      <div style={S.row}>
+        <Field label="Permission"><select value={f.permission} onChange={e => set('permission', e.target.value)}>
+          <option value="pending">Pending — not decided</option><option value="allowed">Allowed — I have permission</option><option value="denied">Denied — do not use</option>
+        </select></Field>
+        <Field label="Permission note (how it was obtained)"><input value={f.permissionNote} onChange={e => set('permissionNote', e.target.value)} placeholder="e.g. Reciter gave written permission on 2027-01-01" /></Field>
+      </div>
+      <Field label="Attribution to display"><input value={f.attribution} onChange={e => set('attribution', e.target.value)} placeholder="e.g. Recitation: Mishary Rashid Alafasy — source: …" /></Field>
+      {err.length > 0 && <p className="muted small">⚠️ {err.join(' ')}</p>}
+      <button type="submit" className="btn small" style={{ marginTop: 10 }}>Open project in Discovery House</button>
+    </form>
+  );
+}
+
+// ── project detail ───────────────────────────────────────────────────────────
+function ProjectView({ channel, project, onChange, onBack }) {
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [assetForm, setAssetForm] = useState({ mimeType: 'video/mp4', width: 1080, height: 1920, durationSec: 30, bytes: 0, base64: '', sourceRef: project.source.url });
+  const [pub, setPub] = useState({ channelId: '', mode: 'draft', dueAt: '', platform: 'instagram', text: '', thumbOffset: 0 });
+  const [permNote, setPermNote] = useState(project.source.permissionNote || '');
+  const p = project;
+  const ref = referenceOf(p.passage);
+  const auto = runAutoQc(p);
+  const writing = checkWriting(p);
+  const channels = (channel.buffer?.channels || []).filter(c => c.supported);
+  const editable = p.approval.status !== 'approved';
+
+  function apply(result, okText) { if (result.ok === false) { setMsg((result.errors || [result.error]).join(' ')); return false; } onChange(result.state); setMsg(okText || ''); return true; }
+
+  function confirmPass(e) {
+    e.preventDefault();
+    apply(confirmPassage(channel, p.id), 'Passage confirmed.');
+  }
+
+  async function doPublish() {
+    if (p.approval.status !== 'approved') { setMsg('This project is not approved yet.'); return; }
+    const ch = channels.find(c => c.id === pub.channelId);
+    if (!ch) { setMsg('Pick a connected Buffer channel.'); return; }
+    const text = pub.text.trim();
+    const dueAt = pub.mode === 'custom' ? pub.dueAt : '';
+    const chk = canSchedule(channel, p.id, ch.id, text, dueAt ? new Date(dueAt).toISOString() : '');
+    if (!chk.ok) { setMsg(chk.error); return; }
+    if (!window.confirm(pub.mode === 'draft' ? `Create a Buffer DRAFT for ${ch.displayName}? (Nothing is published.)` : `Schedule this post on ${ch.displayName} through Buffer?`)) return;
+    setBusy(true); setMsg('');
+    try {
+      let assets = [];
+      const a = p.production.asset;
+      if (a?.base64) {
+        const up = await api('api/buffer/upload', { method: 'POST', body: JSON.stringify({ filename: a.filename || (a.mimeType.includes('video') ? 'clip.mp4' : 'image.png'), base64: a.base64 }) });
+        if (!up.ok) { setMsg(`Upload failed: ${up.json?.error || up.status} ${up.json?.message || ''}`); recordPost(channel, p.id, { channelId: ch.id, platform: ch.service, service: ch.service, status: 'failed', caption: text, error: up.json?.error || 'upload_failed', dedupeKey: '' }); return; }
+        assets = [{ kind: a.mimeType.startsWith('video') ? 'video' : 'image', id: up.json.asset.id, thumbnailOffset: Number(pub.thumbOffset) || 0 }];
+      }
+      const body = { channelId: ch.id, text, mode: pub.mode, assets, ...(pub.mode === 'custom' ? { dueAt: new Date(dueAt).toISOString() } : {}) };
+      const r = await api('api/buffer/posts', { method: 'POST', body: JSON.stringify(body) });
+      if (!r.ok) {
+        const st = recordPost(channel, p.id, { channelId: ch.id, platform: ch.service, service: ch.service, status: 'failed', caption: text, error: r.json?.error || 'buffer_error', dedupeKey: chk.dedupeKey });
+        if (st.state) onChange(st.state);
+        setMsg(`Buffer refused: ${r.json?.error || r.status} — ${r.json?.message || ''}`);
+        return;
+      }
+      const rec = recordPost(channel, p.id, { channelId: ch.id, platform: ch.service, service: ch.service, postId: r.json.post.id, status: r.json.post.status || (pub.mode === 'draft' ? 'draft' : 'scheduled'), dueAt: r.json.post.dueAt || null, caption: text, dedupeKey: chk.dedupeKey, bufferAssetId: assets[0]?.id || null });
+      if (rec.state) onChange(rec.state);
+      setMsg(`✅ Buffer ${r.json.post.status || pub.mode}: ${r.json.post.id}`);
+    } catch (e) { setMsg(String(e?.message || e)); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <div>
+      <button type="button" className="btn ghost small" onClick={onBack}>← All projects</button>
+      <h4 style={{ marginTop: 10 }}>{p.title} <span className="muted small">· {p.taskId}</span></h4>
+      <div style={S.muted}>{STAGES.map((s, i) => <span key={s} style={{ opacity: STAGES.indexOf(p.stage) >= i ? 1 : 0.45 }}>{i ? ' → ' : ''}{STAGE_LABEL[s]}</span>)}</div>
+      {msg && <p className="muted small">ℹ️ {msg}</p>}
+
+      <div style={S.section}>
+        <b>🔎 Discovery House</b>
+        <div style={S.muted}>{p.source.reciter} · {ref || 'reference?'} · <a href={p.source.url} target="_blank" rel="noreferrer noopener">{p.source.url.slice(0, 60)}…</a></div>
+        <div style={S.row}>
+          <Field label="Permission"><select disabled={!editable} value={p.source.permission} onChange={e => onChange(setSourcePermission(channel, p.source.id, e.target.value, permNote))}>
+            <option value="pending">Pending</option><option value="allowed">Allowed</option><option value="denied">Denied</option>
+          </select></Field>
+          <Field label="Permission note"><input disabled={!editable} value={permNote} onChange={e => setPermNote(e.target.value)} onBlur={() => onChange(setSourcePermission(channel, p.source.id, p.source.permission, permNote))} /></Field>
+        </div>
+        <form onSubmit={confirmPass} style={{ ...S.row, marginTop: 8 }}>
+          <Field label="Surah"><select disabled={!editable} value={p.passage.surah} onChange={e => onChange(confirmPassage(channel, p.id, { ...p.passage, surah: Number(e.target.value), ayahFrom: 1, ayahTo: 1 }))}>{SURAH_NAMES.map((n, i) => <option key={n} value={i + 1}>{i + 1}. {n}</option>)}</select></Field>
+          <Field label="From"><input type="number" disabled={!editable} value={p.passage.ayahFrom} onChange={e => onChange(confirmPassage(channel, p.id, { ...p.passage, ayahFrom: Number(e.target.value) }))} style={{ width: 70 }} /></Field>
+          <Field label="To"><input type="number" disabled={!editable} value={p.passage.ayahTo} onChange={e => onChange(confirmPassage(channel, p.id, { ...p.passage, ayahTo: Number(e.target.value) }))} style={{ width: 70 }} /></Field>
+          <button type="submit" className="btn small" disabled={!editable || !validatePassage(p.passage).ok}>Confirm passage</button>
+          <span style={S.muted}>{p.passage.approved ? `Confirmed: ${ref}` : 'Not confirmed'}</span>
+        </form>
+      </div>
+
+      <div style={S.section}>
+        <b>🎬 Production House</b>
+        <div style={S.muted}>Uses the existing FFmpeg runner (9:16, trim, audio level). Only an approved source may be produced. Never synthesise or alter the recitation’s meaning.</div>
+        <div style={S.row}>
+          <Field label="Status"><select disabled={!editable} value={p.production.status} onChange={e => onChange(setProduction(channel, p.id, { status: e.target.value }))}>
+            {['not_started', 'planning', 'rendering', 'ready', 'failed'].map(s => <option key={s} value={s}>{s}</option>)}
+          </select></Field>
+          <Field label="Plan / notes"><input disabled={!editable} value={p.production.plan} onChange={e => onChange(setProduction(channel, p.id, { plan: e.target.value }))} placeholder="e.g. trim 0:12–0:42, 1080×1920, loudnorm" /></Field>
+        </div>
+        <div style={S.muted}>{p.production.asset ? `Asset: ${p.production.asset.mimeType} ${p.production.asset.width}×${p.production.asset.height}, ${p.production.asset.durationSec}s, ${p.production.asset.bytes} B${p.production.asset.base64 ? ' (base64 attached for Buffer upload)' : ''}` : 'No exported asset attached yet.'}</div>
+        {editable && (
+          <details style={{ marginTop: 8 }}><summary className="muted small">Attach exported asset record</summary>
+            <div style={S.row}>
+              <Field label="MIME"><select value={assetForm.mimeType} onChange={e => setAssetForm({ ...assetForm, mimeType: e.target.value })}><option value="video/mp4">video/mp4</option><option value="video/webm">video/webm</option><option value="image/png">image/png</option><option value="image/jpeg">image/jpeg</option></select></Field>
+              <Field label="Width"><input type="number" value={assetForm.width} onChange={e => setAssetForm({ ...assetForm, width: Number(e.target.value) })} style={{ width: 80 }} /></Field>
+              <Field label="Height"><input type="number" value={assetForm.height} onChange={e => setAssetForm({ ...assetForm, height: Number(e.target.value) })} style={{ width: 80 }} /></Field>
+              <Field label="Seconds"><input type="number" value={assetForm.durationSec} onChange={e => setAssetForm({ ...assetForm, durationSec: Number(e.target.value) })} style={{ width: 80 }} /></Field>
+              <Field label="Bytes"><input type="number" value={assetForm.bytes} onChange={e => setAssetForm({ ...assetForm, bytes: Number(e.target.value) })} style={{ width: 100 }} /></Field>
+            </div>
+            <Field label="Base64 file (optional — needed to upload to Buffer)"><input value={assetForm.base64} onChange={e => setAssetForm({ ...assetForm, base64: e.target.value })} placeholder="paste base64 or leave empty" /></Field>
+            <button type="button" className="btn small" style={{ marginTop: 6 }} onClick={() => { const r = attachAsset(channel, p.id, assetForm); if (!apply(r, 'Asset attached.')) return; }}>Save asset</button>
+          </details>
+        )}
+      </div>
+
+      <div style={S.section}>
+        <b>✍️ Writing House</b>
+        <div style={S.muted}>Each caption must include the exact reference “{ref}”. Arabic text is only accepted when marked as copied from a trusted source. Translation needs its source. Limits: IG {TEXT_LIMITS.instagram}, TikTok {TEXT_LIMITS.tiktok}, Pinterest {TEXT_LIMITS.pinterest} chars; hashtags ≤ {MAX_HASHTAGS.instagram}/{MAX_HASHTAGS.tiktok}/{MAX_HASHTAGS.pinterest}.</div>
+        {PLATFORMS.map(platform => {
+          const d = p.writing?.[platform] || { caption: '', translation: '', translationSource: '', arabicSource: '' };
+          return (
+            <div key={platform} style={{ marginTop: 10 }}>
+              <b style={{ textTransform: 'capitalize' }}>{platform}</b>
+              <textarea disabled={!editable} rows={3} style={{ width: '100%' }} value={d.caption} placeholder={`Caption including “${ref}”…`} onChange={e => onChange(setDraft(channel, p.id, platform, { caption: e.target.value }))} />
+              <div style={S.row}>
+                <Field label="Translation (optional)"><input disabled={!editable} value={d.translation} onChange={e => onChange(setDraft(channel, p.id, platform, { translation: e.target.value }))} /></Field>
+                <Field label="Translation source"><input disabled={!editable} value={d.translationSource} onChange={e => onChange(setDraft(channel, p.id, platform, { translationSource: e.target.value }))} placeholder="e.g. Sahih International" /></Field>
+                <label className="check" style={{ marginTop: 18 }}><input type="checkbox" disabled={!editable} checked={d.arabicSource === 'trusted-copy'} onChange={e => onChange(setDraft(channel, p.id, platform, { arabicSource: e.target.checked ? 'trusted-copy' : '' }))} /> Arabic is copied from a trusted source</label>
+              </div>
+            </div>
+          );
+        })}
+        {!writing.ok && <p className="muted small">⚠️ {writing.errors.slice(0, 3).join(' ')}</p>}
+      </div>
+
+      <div style={S.section}>
+        <b>✅ Quality Control House</b>
+        <div style={S.muted}>Auto checks ({auto.checks.filter(c => c.pass).length}/{auto.checks.length} pass)</div>
+        {auto.checks.map(c => <div key={c.id} style={S.muted}>{c.pass ? '✅' : '❌'} {c.label}{c.detail ? ` — ${c.detail}` : ''}</div>)}
+        <div style={{ marginTop: 6 }}>{QC_ITEMS.map(i => (
+          <label key={i.id} className="check" style={{ marginTop: 4 }}><input type="checkbox" disabled={!editable} checked={!!p.qc?.manual?.[i.id]} onChange={e => onChange(setQcManual(channel, p.id, i.id, e.target.checked))} /> {i.label}</label>
+        ))}</div>
+        <button type="button" className="btn small" style={{ marginTop: 8 }} disabled={!editable} onClick={() => { const r = recordQc(channel, p.id); if (r.state) onChange(r.state); setMsg(r.passed ? 'Quality control passed.' : `QC failed: ${[...(r.failedDetails || []), ...(r.manualLeft || [])].slice(0, 3).join('; ')}`); }}>Run quality control</button>
+        {p.qc?.result && <span style={S.muted}> · last result: {p.qc.result}</span>}
+      </div>
+
+      <div style={S.section}>
+        <b>🖐️ Approval</b>
+        <div style={S.muted}>Status: {p.approval.status}{p.approval.note ? ` — ${p.approval.note}` : ''}. Nothing reaches Buffer without your approval.</div>
+        <div style={S.row}>
+          <button type="button" className="btn small" disabled={!editable || p.approval.status === 'requested'} onClick={() => apply(requestApproval(channel, p.id), 'Sent for your approval.')}>Request approval</button>
+          <button type="button" className="btn gold small" disabled={p.approval.status !== 'requested'} onClick={() => { if (window.confirm('Approve this project for scheduling?')) apply(decideApproval(channel, p.id, 'approved'), 'Approved ✅'); }}>Approve ✓</button>
+          <button type="button" className="btn ghost small" disabled={p.approval.status !== 'requested'} onClick={() => { if (window.confirm('Reject this project? You can reopen it later.')) apply(decideApproval(channel, p.id, 'rejected'), 'Rejected.'); }}>Reject ✕</button>
+        </div>
+      </div>
+
+      <div style={S.section}>
+        <b>📤 Publishing House — Buffer</b>
+        {p.approval.status !== 'approved' ? <p className="muted small">Scheduling unlocks after you approve the project.</p> : !channels.length ? <p className="muted small">No Instagram, TikTok or Pinterest channels loaded. Open the Buffer tab and press “Check Buffer”.</p> : (
+          <>
+            <div style={S.row}>
+              <Field label="Channel"><select value={pub.channelId} onChange={e => setPub({ ...pub, channelId: e.target.value })}><option value="">Pick channel…</option>{channels.map(c => <option key={c.id} value={c.id}>{c.service} · {c.displayName} ({scheduledCount(channel, c.id)}/{SCHEDULED_CAP} scheduled)</option>)}</select></Field>
+              <Field label="Mode"><select value={pub.mode} onChange={e => setPub({ ...pub, mode: e.target.value })}><option value="draft">Draft (not scheduled)</option><option value="queue">Add to queue (next slot)</option><option value="custom">Schedule for a time</option></select></Field>
+              {pub.mode === 'custom' && <Field label="When (local time)"><input type="datetime-local" value={pub.dueAt} onChange={e => setPub({ ...pub, dueAt: e.target.value })} /></Field>}
+            </div>
+            <Field label="Post caption"><textarea rows={3} style={{ width: '100%' }} value={pub.text} onChange={e => setPub({ ...pub, text: e.target.value })} placeholder={`Use the approved caption including “${ref}”`} /></Field>
+            <div style={S.row}>
+              <button type="button" className="btn small" disabled={busy} onClick={() => setPub(x => ({ ...x, text: (p.writing?.[channels.find(c => c.id === x.channelId)?.service] || p.writing?.instagram)?.caption || '' }))}>Use written caption</button>
+              <button type="button" className="btn gold small" disabled={busy} onClick={doPublish}>{busy ? 'Working…' : pub.mode === 'draft' ? 'Create Buffer draft' : 'Schedule through Buffer'}</button>
+            </div>
+          </>
+        )}
+        {(p.posts || []).length > 0 && <div style={{ marginTop: 8 }}>{p.posts.map(x => <div key={x.id} style={S.muted}>{x.status === 'failed' ? '❌' : '📌'} {x.platform} · {x.status}{x.postId ? ` · ${x.postId}` : ''}{x.dueAt ? ` · ${x.dueAt}` : ''}{x.error ? ` · ${x.error}` : ''}</div>)}</div>}
+      </div>
+
+      <div style={S.section}>
+        <b>📜 History</b>
+        {(p.history || []).slice(0, 8).map(h => <div key={h.at + h.text} style={S.muted}>{String(h.at).slice(0, 16).replace('T', ' ')} · {h.text}</div>)}
+      </div>
+    </div>
+  );
+}
+
+// ── modal ────────────────────────────────────────────────────────────────────
+export function ChannelStudioModal({ channel, onClose, onChange }) {
+  const [tab, setTab] = useState('projects');
+  const [selId, setSelId] = useState(null);
+  const state = channel;
+  const projects = state.projects || [];
+  const sel = projects.find(p => p.id === selId) || null;
+  const awaiting = projects.filter(p => p.approval.status === 'requested');
+  return (
+    <div className="drawer-backdrop center" onClick={onClose}>
+      <section className="modal tool-modal" onClick={e => e.stopPropagation()} aria-label="Channel Studio">
+        <button type="button" className="close" onClick={onClose} aria-label="Close">✕</button>
+        <h3>🕌 Channel Studio <span className="muted small">· Islamic content pipeline</span></h3>
+        <p className="muted small">Town Hall coordinates Discovery → Passage → Production → Writing → Quality Control → your approval → Buffer. Agents research, plan, draft and edit approved sources; you approve before anything is scheduled. Nothing here fabricates recitations, Arabic text, references or translations.</p>
+        <nav className="tool-tabs" role="tablist">
+          {[['projects', `🗂️ Projects (${projects.length})`], ['discovery', '🔎 Discovery House'], ['approvals', `🖐️ Approvals${awaiting.length ? ` (${awaiting.length})` : ''}`], ['buffer', '📤 Buffer'], ['houses', '🏘️ Houses']].map(([id, label]) => (
+            <button key={id} type="button" role="tab" className={tab === id ? 'on' : ''} onClick={() => setTab(id)}>{label}</button>
+          ))}
+        </nav>
+        {tab === 'discovery' && <DiscoveryTab channel={state} onChange={onChange} onOpen={(id) => { setSelId(id); setTab('projects'); }} />}
+        {tab === 'buffer' && <BufferTab channel={state} onChange={onChange} />}
+        {tab === 'approvals' && (
+          <div>
+            {!awaiting.length && <p className="muted small">Nothing is waiting for approval. A project appears here once quality control passes and it is sent for approval.</p>}
+            {awaiting.map(p => (
+              <div key={p.id} style={S.section}>
+                <b>{p.title}</b> <span className="muted small">· {p.taskId} · {referenceOf(p.passage)}</span>
+                <div style={S.muted}>{Object.entries(p.writing || {}).filter(([, d]) => d.caption).map(([k, d]) => `${k}: “${d.caption}”`).join(' · ') || 'No captions yet.'}</div>
+                <div style={{ ...S.row, marginTop: 8 }}>
+                  <button type="button" className="btn small" onClick={() => { setSelId(p.id); setTab('projects'); }}>Open project</button>
+                  <button type="button" className="btn gold small" onClick={() => { if (window.confirm(`Approve “${p.title}” for scheduling?`)) onChange(decideApproval(state, p.id, 'approved')); }}>Approve ✓</button>
+                  <button type="button" className="btn ghost small" onClick={() => { if (window.confirm(`Reject “${p.title}”?`)) onChange(decideApproval(state, p.id, 'rejected')); }}>Reject ✕</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        {tab === 'projects' && (sel
+          ? <ProjectView channel={state} project={sel} onChange={onChange} onBack={() => setSelId(null)} />
+          : (
+            <div>
+              {!projects.length && <p className="muted small">No projects yet. Start in 🔎 Discovery House: record a recitation source (link, reciter, surah and ayahs), then open it as a project.</p>}
+              {projects.map(p => (
+                <div key={p.id} style={{ ...S.section, cursor: 'pointer' }} onClick={() => setSelId(p.id)}>
+                  <b>{p.title}</b> <span className="muted small">· {p.taskId} · {referenceOf(p.passage)}</span>
+                  <div style={S.muted}>{STAGE_LABEL[p.stage]} · permission: {p.source.permission} · approval: {p.approval.status} · posts: {(p.posts || []).length}</div>
+                </div>
+              ))}
+            </div>
+          ))}
+        {tab === 'houses' && (
+          <div>{HOUSES.map(h => (
+            <div key={h.id} style={S.section}>
+              <b>{h.icon} {h.name}{h.optional ? ' (optional)' : ''}</b> <span className="muted small">— {h.duty}</span>
+              <div style={S.muted}>May: {h.may.join('; ')}.</div>
+              <div style={S.muted}>Must not: {h.mustNot.join('; ')}.</div>
+            </div>
+          ))}</div>
+        )}
+      </section>
+    </div>
+  );
+}
