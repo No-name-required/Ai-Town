@@ -6,8 +6,8 @@ Buffer stays the central scheduling system).
 
 Hard rules (carried for the whole phase):
 
-- $0: no paid service, no card. Buffer Free limits respected (10 scheduled posts per channel at a
-  time; 1 API key; 600 requests/24 h).
+- $0: no paid service, no card. Buffer Free limits respected (10 scheduled posts per channel at
+  a time; 1 API key; 600 requests/24 h).
 - No fabrication: never invent Qur'anic Arabic, reciters, verse references or translations.
   Captions must carry the exact reference; a translation needs its named source; Arabic in a
   caption is only accepted when marked as copied from a trusted source.
