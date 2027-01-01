@@ -6,6 +6,12 @@ import {
   setBufferChannels, scheduledCount, runAutoQc, checkWriting, validateSource, validatePassage,
   RENDER_PRESET, probeFacts, planRender, checkRenderProbe, assetFromRender,
 } from './channel.js';
+import {
+  approvedAgents, buildCaptionPrompt, buildQcPrompt, buildDiscoveryPrompt,
+  parseCaptionProposal, parseQcReview, parseDiscoveryCandidates, makeProposal,
+  addProjectProposal, applyCaptionProposal, rejectProposal, acceptQcItem,
+  addDiscoveryProposal, dismissDiscoveryProposal, markDiscoveryCandidateUsed,
+} from './channel-agents.js';
 
 async function api(path, init = {}) {
   const res = await fetch(path, { ...init, headers: { Accept: 'application/json', ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...(init.headers || {}) } });
@@ -16,6 +22,30 @@ async function api(path, init = {}) {
 
 const S = { section: { border: '2px dashed var(--line)', borderRadius: 14, padding: 12, marginTop: 12 }, row: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }, muted: { color: 'var(--muted)', fontWeight: 700, fontSize: 12 } };
 const Field = ({ label, children }) => <label>{label}{children}</label>;
+
+// Shared agent controls (Stage 3): only agents with an approved model
+// assignment are offered; "Simulated (mock)" runs are marked everywhere.
+function AgentControls({ agents, agentId, setAgentId, sim, setSim, busy, label, onRun, disabled }) {
+  return (
+    <div style={S.row}>
+      <Field label="Agent"><select value={agentId} onChange={e => setAgentId(e.target.value)} disabled={disabled || !agents.length}>
+        {!agents.length && <option value="">No agent with an approved model assignment</option>}
+        {agents.map(a => <option key={a.id} value={a.id}>{a.name} · {a.model}</option>)}
+      </select></Field>
+      <label className="check" style={{ marginTop: 18 }}><input type="checkbox" checked={sim} onChange={e => setSim(e.target.checked)} /> Simulated (mock)</label>
+      <button type="button" className="btn small" style={{ marginTop: 18 }} disabled={disabled || busy || !agentId} onClick={onRun}>{busy ? 'Running…' : label}</button>
+    </div>
+  );
+}
+function proposalWho(prop) {
+  return `${prop.agentName}${prop.model?.name ? ` · ${prop.model.name}` : ''}${prop.simulated ? ' · SIMULATED (not a real model reply)' : ''} · ${String(prop.at || '').slice(0, 16).replace('T', ' ')}`;
+}
+function runFailureReason(res) {
+  if (res.status === 'not_assigned' || res.status === 'not_approved') return 'Approve a model assignment for this agent first (Agent assignments tab).';
+  if (res.status === 'rate_limited') return 'Provider rate limit — nothing was retried; try again later.';
+  if (res.status === 'budget_exhausted') return 'Usage budget reached for this agent.';
+  return res.error || res.status || 'unknown error';
+}
 
 // ── Buffer tab ───────────────────────────────────────────────────────────────
 function BufferTab({ channel, onChange }) {
@@ -70,11 +100,46 @@ function BufferTab({ channel, onChange }) {
 }
 
 // ── Discovery tab: record a source and open a project ────────────────────────
-function DiscoveryTab({ channel, onChange, onOpen }) {
+function DiscoveryTab({ channel, onChange, onOpen, agents = [], onRunAgent = null }) {
   const [f, setF] = useState({ title: '', reciter: '', url: '', surah: 1, ayahFrom: 1, ayahTo: 1, permission: 'pending', permissionNote: '', attribution: '' });
   const [err, setErr] = useState([]);
   const set = (k, v) => setF(x => ({ ...x, [k]: v }));
   const max = surahAyahs(Number(f.surah));
+  const approved = approvedAgents(agents);
+  const [agentId, setAgentId] = useState(approved[0]?.id || '');
+  const [sim, setSim] = useState(false);
+  const [query, setQuery] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [agentMsg, setAgentMsg] = useState('');
+  const suggestions = channel.discoverySuggestions || [];
+
+  async function runResearch() {
+    if (!onRunAgent) { setAgentMsg('Agents are not available here.'); return; }
+    setBusy(true); setAgentMsg('');
+    try {
+      const res = await onRunAgent(agentId, buildDiscoveryPrompt(query), sim);
+      if (res.status !== 'done' || !res.text) { setAgentMsg(`Agent run failed: ${runFailureReason(res)}`); return; }
+      const parsed = parseDiscoveryCandidates(res.text);
+      const prop = makeProposal({ kind: 'discovery_research', agent: { id: agentId, name: res.agentName }, model: res.model, simulated: res.simulated, raw: res.text, parsed });
+      if (!prop) { setAgentMsg('Could not record the agent run.'); return; }
+      const added = addDiscoveryProposal(channel, prop);
+      if (added.ok) onChange(added.state);
+      setAgentMsg(parsed.ok
+        ? `${res.agentName}${res.simulated ? ' (simulated)' : ''} suggested ${parsed.items.length} candidate${parsed.items.length === 1 ? '' : 's'} — unverified, check each link before using it.`
+        : `${res.agentName}${res.simulated ? ' (simulated)' : ''}: ${(parsed.errors || []).join(' ')}`);
+    } catch (e) { setAgentMsg(String(e?.message || e)); }
+    finally { setBusy(false); }
+  }
+
+  function openCandidate(prop, cand) {
+    const src = { title: cand.title, reciter: cand.reciter, url: cand.url, surah: cand.surah, ayahFrom: cand.ayahFrom, ayahTo: cand.ayahTo, permission: 'pending', permissionNote: '', attribution: cand.attribution, foundBy: prop.agentName };
+    const v = validateSource(src);
+    if (!v.ok) { setAgentMsg(v.errors.join(' ')); return; }
+    const r = newProject(channel, { title: cand.title, source: src });
+    if (!r.ok) { setAgentMsg(r.errors.join(' ')); return; }
+    onChange(markDiscoveryCandidateUsed(r.state, prop.id, cand.index, r.project.id));
+    onOpen(r.project.id);
+  }
   function submit(e) {
     e.preventDefault();
     const src = { title: f.title, reciter: f.reciter, url: f.url, surah: Number(f.surah), ayahFrom: Number(f.ayahFrom), ayahTo: Number(f.ayahTo), permission: f.permission, permissionNote: f.permissionNote, attribution: f.attribution, foundBy: 'Discovery House' };
@@ -108,14 +173,54 @@ function DiscoveryTab({ channel, onChange, onOpen }) {
       <Field label="Attribution to display"><input value={f.attribution} onChange={e => set('attribution', e.target.value)} placeholder="e.g. Recitation: Mishary Rashid Alafasy — source: …" /></Field>
       {err.length > 0 && <p className="muted small">⚠️ {err.join(' ')}</p>}
       <button type="submit" className="btn small" style={{ marginTop: 10 }}>Open project in Discovery House</button>
+
+      <div style={{ ...S.section, marginTop: 14 }}>
+        <b>🤖 Ask an agent to research candidates</b>
+        <div style={S.muted}>An approved town agent suggests possible recitation links. Its answer is unverified: check the link, reciter and reference yourself before opening a project. Suggestions are never recorded as sources and permission always starts as <b>pending</b>.</div>
+        <div style={S.row}>
+          <Field label="What are you looking for? (optional)"><input value={query} onChange={e => setQuery(e.target.value)} placeholder="e.g. Ar-Rahman 1–13, short clip" /></Field>
+        </div>
+        <AgentControls agents={approved} agentId={agentId} setAgentId={setAgentId} sim={sim} setSim={setSim} busy={busy} label="Run research agent" onRun={runResearch} />
+        {!approved.length && <p className="muted small">No agent has an approved model assignment yet — approve one in the Agent assignments tab (Town Hall) to let agents help here.</p>}
+        {agentMsg && <p className="muted small">ℹ️ {agentMsg}</p>}
+        {suggestions.map(prop => (
+          <div key={prop.id} style={{ ...S.section, marginTop: 8 }}>
+            <b>🔎 {prop.agentName}</b> <span style={S.muted}>· {proposalWho(prop)} · {prop.status === 'used' ? 'used' : 'unverified suggestion'}</span>
+            {(prop.errors || []).length > 0 && <p className="muted small">⚠️ {prop.errors.join(' ')}</p>}
+            {(prop.items || []).map(c => (
+              <div key={c.index} style={{ ...S.section, marginTop: 6 }}>
+                <b>{c.title}</b> <span style={S.muted}>· {c.reciter} · {referenceOf(c)}</span>
+                <div style={S.muted}><a href={c.url} target="_blank" rel="noreferrer noopener">{c.url.slice(0, 80)}</a></div>
+                {c.attribution && <div style={S.muted}>Credit: {c.attribution}</div>}
+                {c.note && <div style={S.muted}>Agent note: {c.note}</div>}
+                <div style={{ ...S.row, marginTop: 6 }}>
+                  {c.usedProjectId ? <span style={S.muted}>Opened as a project ✅</span> : <button type="button" className="btn small" onClick={() => openCandidate(prop, c)}>Open project from this candidate</button>}
+                </div>
+              </div>
+            ))}
+            {(prop.rejected || []).length > 0 && <div style={S.muted}>Rejected by the rules: {(prop.rejected || []).map((r, i) => <span key={i}>“{r.title}” — {(r.reasons || []).join(' ')} </span>)}</div>}
+            <details style={{ marginTop: 6 }}><summary className="muted small">Raw agent reply</summary><pre style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>{prop.raw}</pre></details>
+            <button type="button" className="btn ghost small" style={{ marginTop: 6 }} onClick={() => onChange(dismissDiscoveryProposal(channel, prop.id))}>Dismiss suggestions</button>
+          </div>
+        ))}
+      </div>
     </form>
   );
 }
 
 // ── project detail ───────────────────────────────────────────────────────────
-function ProjectView({ channel, project, onChange, onBack, runnerTools = [], runnerInfo = null }) {
+function ProjectView({ channel, project, onChange, onBack, runnerTools = [], runnerInfo = null, agents = [], onRunAgent = null }) {
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
+  // Stage 3: writing / QC agents. Only agents with an approved assignment are
+  // offered; every reply becomes a pending proposal the user applies himself.
+  const approved = approvedAgents(agents);
+  const [agentId, setAgentId] = useState(approved[0]?.id || '');
+  const [sim, setSim] = useState(false);
+  const [agentBusy, setAgentBusy] = useState(false);
+  const [capMsg, setCapMsg] = useState('');
+  const [qcMsg, setQcMsg] = useState('');
+  const [platform, setPlatform] = useState('instagram');
   const [assetForm, setAssetForm] = useState({ mimeType: 'video/mp4', width: 1080, height: 1920, durationSec: 30, bytes: 0, base64: '', sourceRef: project.source.url });
   const [pub, setPub] = useState({ channelId: '', mode: 'draft', dueAt: '', platform: 'instagram', text: '', thumbOffset: 0 });
   const [permNote, setPermNote] = useState(project.source.permissionNote || '');
@@ -179,6 +284,54 @@ function ProjectView({ channel, project, onChange, onBack, runnerTools = [], run
   const editable = p.approval.status !== 'approved';
 
   function apply(result, okText) { if (result.ok === false) { setMsg((result.errors || [result.error]).join(' ')); return false; } onChange(result.state); setMsg(okText || ''); return true; }
+
+  async function runAgentTask(taskText, setLocal) {
+    if (!onRunAgent) { setLocal('Agents are not available here.'); return null; }
+    if (!agentId) { setLocal('Approve a model assignment for an agent first (Agent assignments tab).'); return null; }
+    setAgentBusy(true); setLocal('');
+    try {
+      const res = await onRunAgent(agentId, taskText, sim);
+      if (res.status !== 'done' || !res.text) { setLocal(`Agent run failed: ${runFailureReason(res)}`); return null; }
+      return res;
+    } catch (e) { setLocal(String(e?.message || e)); return null; }
+    finally { setAgentBusy(false); }
+  }
+
+  async function runCaptionAgent() {
+    const res = await runAgentTask(buildCaptionPrompt(p, platform), setCapMsg);
+    if (!res) return;
+    const parsed = parseCaptionProposal(res.text, { project: p, platform });
+    const prop = makeProposal({ kind: 'caption_draft', agent: { id: agentId, name: res.agentName }, model: res.model, simulated: res.simulated, raw: res.text, parsed, platform });
+    if (!prop) { setCapMsg('Could not record the agent run.'); return; }
+    const added = addProjectProposal(channel, p.id, prop);
+    if (added.ok) onChange(added.state);
+    setCapMsg(parsed.ok
+      ? `${res.agentName}${res.simulated ? ' (simulated)' : ''} proposed ${parsed.items.length} caption option${parsed.items.length === 1 ? '' : 's'} for ${platform} — review and apply below.`
+      : `${res.agentName}${res.simulated ? ' (simulated)' : ''}: ${(parsed.errors || []).join(' ')}`);
+  }
+
+  async function runQcAgent() {
+    const res = await runAgentTask(buildQcPrompt(p), setQcMsg);
+    if (!res) return;
+    const parsed = parseQcReview(res.text, p);
+    const prop = makeProposal({ kind: 'qc_review', agent: { id: agentId, name: res.agentName }, model: res.model, simulated: res.simulated, raw: res.text, parsed });
+    if (!prop) { setQcMsg('Could not record the agent run.'); return; }
+    const added = addProjectProposal(channel, p.id, prop);
+    if (added.ok) onChange(added.state);
+    setQcMsg(parsed.ok
+      ? `${res.agentName}${res.simulated ? ' (simulated)' : ''} answered ${parsed.items.length} checklist item${parsed.items.length === 1 ? '' : 's'} — its answers are advisory; you decide what to tick.`
+      : `${res.agentName}${res.simulated ? ' (simulated)' : ''}: ${(parsed.errors || []).join(' ')}`);
+  }
+
+  function acceptAgentQc(prop, item) {
+    const r = acceptQcItem(channel, p.id, prop.id, item.id);
+    if (r.ok === false) { setQcMsg((r.errors || []).join(' ')); return; }
+    onChange(r.state);
+    setQcMsg(`✅ Ticked “${item.label}” from ${prop.agentName}${prop.simulated ? ' (simulated)' : ''}’s answer. The agent note is kept on the item.`);
+  }
+  const proposals = p.agentProposals || [];
+  const captionProps = proposals.filter(x => x.kind === 'caption_draft');
+  const qcProps = proposals.filter(x => x.kind === 'qc_review');
 
   function confirmPass(e) {
     e.preventDefault();
@@ -316,6 +469,38 @@ function ProjectView({ channel, project, onChange, onBack, runnerTools = [], run
           );
         })}
         {!writing.ok && <p className="muted small">⚠️ {writing.errors.slice(0, 3).join(' ')}</p>}
+
+        {editable && (
+          <div style={{ ...S.section, marginTop: 8 }}>
+            <b>🤖 Ask an agent to draft captions</b>
+            <div style={S.muted}>The agent proposes captions for one platform. It may not write Arabic, Qur’anic text, other verse references or an unattributed translation — such captions are rejected. Nothing is written into the project until you press “Apply”.</div>
+            <div style={S.row}>
+              <Field label="Platform"><select value={platform} onChange={e => setPlatform(e.target.value)}>{PLATFORMS.map(pf => <option key={pf} value={pf}>{pf}</option>)}</select></Field>
+            </div>
+            <AgentControls agents={approved} agentId={agentId} setAgentId={setAgentId} sim={sim} setSim={setSim} busy={agentBusy} label="Ask for captions" onRun={runCaptionAgent} />
+            {!approved.length && <p className="muted small">No agent has an approved model assignment yet — approve one in the Agent assignments tab (Town Hall).</p>}
+            {capMsg && <p className="muted small">ℹ️ {capMsg}</p>}
+            {captionProps.slice(0, 3).map(prop => (
+              <div key={prop.id} style={{ ...S.section, marginTop: 8 }}>
+                <b>✍️ {prop.platform} · {prop.agentName}</b> <span style={S.muted}>· {proposalWho(prop)} · {prop.status}</span>
+                {(prop.errors || []).length > 0 && <p className="muted small">⚠️ {prop.errors.join(' ')}</p>}
+                {(prop.items || []).map(item => (
+                  <div key={item.index} style={{ ...S.section, marginTop: 6 }}>
+                    <div style={{ whiteSpace: 'pre-wrap' }}>{item.caption}</div>
+                    {item.translation && <div style={S.muted}>Translation: “{item.translation}” — {item.translationSource}</div>}
+                    <div style={{ ...S.row, marginTop: 6 }}>
+                      {prop.status === 'pending' && <button type="button" className="btn small" onClick={() => { const r = applyCaptionProposal(channel, p.id, prop.id, item.index); if (r.ok === false) setCapMsg((r.errors || []).join(' ')); else { onChange(r.state); setCapMsg(`Applied the agent’s caption for ${prop.platform} — edit it above if needed.`); } }}>Apply to {prop.platform}</button>}
+                      {prop.status === 'applied' && prop.appliedItem === item.index && <span style={S.muted}>Applied ✅</span>}
+                    </div>
+                  </div>
+                ))}
+                {(prop.rejected || []).length > 0 && <div style={S.muted}>Rejected by the writing rules: {(prop.rejected || []).map((r, i) => <div key={i}>“{r.caption}” — {(r.reasons || []).join(' ')}</div>)}</div>}
+                <details style={{ marginTop: 4 }}><summary className="muted small">Raw agent reply</summary><pre style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>{prop.raw}</pre></details>
+                {prop.status === 'pending' && <button type="button" className="btn ghost small" style={{ marginTop: 6 }} onClick={() => { const r = rejectProposal(channel, p.id, prop.id); if (r.ok !== false) onChange(r.state); }}>Dismiss proposal</button>}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div style={S.section}>
@@ -323,10 +508,39 @@ function ProjectView({ channel, project, onChange, onBack, runnerTools = [], run
         <div style={S.muted}>Auto checks ({auto.checks.filter(c => c.pass).length}/{auto.checks.length} pass)</div>
         {auto.checks.map(c => <div key={c.id} style={S.muted}>{c.pass ? '✅' : '❌'} {c.label}{c.detail ? ` — ${c.detail}` : ''}</div>)}
         <div style={{ marginTop: 6 }}>{QC_ITEMS.map(i => (
-          <label key={i.id} className="check" style={{ marginTop: 4 }}><input type="checkbox" disabled={!editable} checked={!!p.qc?.manual?.[i.id]} onChange={e => onChange(setQcManual(channel, p.id, i.id, e.target.checked))} /> {i.label}</label>
+          <div key={i.id}>
+            <label className="check" style={{ marginTop: 4 }}><input type="checkbox" disabled={!editable} checked={!!p.qc?.manual?.[i.id]} onChange={e => onChange(setQcManual(channel, p.id, i.id, e.target.checked))} /> {i.label}</label>
+            {p.qc?.manualSource?.[i.id] && <div style={{ ...S.muted, marginLeft: 26 }}>↳ ticked from {p.qc.manualSource[i.id].agentName}{p.qc.manualSource[i.id].simulated ? ' (simulated)' : ''}’s answer: “{p.qc.manualSource[i.id].note}”</div>}
+          </div>
         ))}</div>
         <button type="button" className="btn small" style={{ marginTop: 8 }} disabled={!editable} onClick={() => { const r = recordQc(channel, p.id); if (r.state) onChange(r.state); setMsg(r.passed ? 'Quality control passed.' : `QC failed: ${[...(r.failedDetails || []), ...(r.manualLeft || [])].slice(0, 3).join('; ')}`); }}>Run quality control</button>
         {p.qc?.result && <span style={S.muted}> · last result: {p.qc.result}</span>}
+
+        {editable && (
+          <div style={{ ...S.section, marginTop: 8 }}>
+            <b>🤖 Ask an agent to review the checklist</b>
+            <div style={S.muted}>The agent sees the project records above and gives a second opinion per item (pass / fail / unclear). Its answers are advisory and shown with its name and model; ticking an item is still your click, and the agent’s reason is kept on that item. Audio and video quality usually come back “unclear” — check those yourself.</div>
+            <AgentControls agents={approved} agentId={agentId} setAgentId={setAgentId} sim={sim} setSim={setSim} busy={agentBusy} label="Ask for QC review" onRun={runQcAgent} />
+            {qcProps.slice(0, 2).map(prop => (
+              <div key={prop.id} style={{ ...S.section, marginTop: 8 }}>
+                <b>✅ {prop.agentName}</b> <span style={S.muted}>· {proposalWho(prop)} · {prop.status}</span>
+                {(prop.errors || []).length > 0 && <p className="muted small">⚠️ {prop.errors.join(' ')}</p>}
+                {(prop.items || []).map(it => (
+                  <div key={it.id} style={{ marginTop: 6 }}>
+                    <div>{it.verdict === 'pass' ? '✅' : it.verdict === 'fail' ? '❌' : '❓'} <b>{it.label}</b> <span style={S.muted}>— agent says {it.verdict}{it.note ? `: “${it.note}”` : ''}</span></div>
+                    {it.verdict === 'pass' && !p.qc?.manual?.[it.id] && <button type="button" className="btn small" style={{ marginTop: 4 }} onClick={() => acceptAgentQc(prop, it)}>Accept this pass and tick it ✓</button>}
+                    {it.accepted && <span style={S.muted}> · accepted ✓</span>}
+                  </div>
+                ))}
+                {(prop.items || []).length === 0 && <p className="muted small">No checklist items were answered.</p>}
+                {(prop.missing || []).length > 0 && <div style={S.muted}>Not answered by the agent: {prop.missing.map(id => QC_ITEMS.find(q => q.id === id)?.label || id).join('; ')}</div>}
+                <details style={{ marginTop: 4 }}><summary className="muted small">Raw agent reply</summary><pre style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>{prop.raw}</pre></details>
+                {prop.status === 'pending' && <button type="button" className="btn ghost small" style={{ marginTop: 6 }} onClick={() => { const r = rejectProposal(channel, p.id, prop.id); if (r.ok !== false) onChange(r.state); }}>Dismiss review</button>}
+              </div>
+            ))}
+            {qcMsg && <p className="muted small">ℹ️ {qcMsg}</p>}
+          </div>
+        )}
       </div>
 
       <div style={S.section}>
@@ -367,7 +581,7 @@ function ProjectView({ channel, project, onChange, onBack, runnerTools = [], run
 }
 
 // ── modal ────────────────────────────────────────────────────────────────────
-export function ChannelStudioModal({ channel, onClose, onChange, runnerTools = [], runnerInfo = null }) {
+export function ChannelStudioModal({ channel, onClose, onChange, runnerTools = [], runnerInfo = null, agents = [], onRunAgent = null }) {
   const [tab, setTab] = useState('projects');
   const [selId, setSelId] = useState(null);
   const state = channel;
@@ -379,13 +593,13 @@ export function ChannelStudioModal({ channel, onClose, onChange, runnerTools = [
       <section className="modal tool-modal" onClick={e => e.stopPropagation()} aria-label="Channel Studio">
         <button type="button" className="close" onClick={onClose} aria-label="Close">✕</button>
         <h3>🕌 Channel Studio <span className="muted small">· Islamic content pipeline</span></h3>
-        <p className="muted small">Town Hall coordinates Discovery → Passage → Production → Writing → Quality Control → your approval → Buffer. Agents research, plan, draft and edit approved sources; you approve before anything is scheduled. Nothing here fabricates recitations, Arabic text, references or translations.</p>
+        <p className="muted small">Town Hall coordinates Discovery → Passage → Production → Writing → Quality Control → your approval → Buffer. Approved town agents can research candidates, draft captions and review the QC checklist — every agent answer is a proposal you review and apply yourself. You approve before anything is scheduled. Nothing here fabricates recitations, Arabic text, references or translations.</p>
         <nav className="tool-tabs" role="tablist">
           {[['projects', `🗂️ Projects (${projects.length})`], ['discovery', '🔎 Discovery House'], ['approvals', `🖐️ Approvals${awaiting.length ? ` (${awaiting.length})` : ''}`], ['buffer', '📤 Buffer'], ['houses', '🏘️ Houses']].map(([id, label]) => (
             <button key={id} type="button" role="tab" className={tab === id ? 'on' : ''} onClick={() => setTab(id)}>{label}</button>
           ))}
         </nav>
-        {tab === 'discovery' && <DiscoveryTab channel={state} onChange={onChange} onOpen={(id) => { setSelId(id); setTab('projects'); }} />}
+        {tab === 'discovery' && <DiscoveryTab channel={state} onChange={onChange} onOpen={(id) => { setSelId(id); setTab('projects'); }} agents={agents} onRunAgent={onRunAgent} />}
         {tab === 'buffer' && <BufferTab channel={state} onChange={onChange} />}
         {tab === 'approvals' && (
           <div>
@@ -404,7 +618,7 @@ export function ChannelStudioModal({ channel, onClose, onChange, runnerTools = [
           </div>
         )}
         {tab === 'projects' && (sel
-          ? <ProjectView channel={state} project={sel} onChange={onChange} onBack={() => setSelId(null)} runnerTools={runnerTools} runnerInfo={runnerInfo} />
+          ? <ProjectView channel={state} project={sel} onChange={onChange} onBack={() => setSelId(null)} runnerTools={runnerTools} runnerInfo={runnerInfo} agents={agents} onRunAgent={onRunAgent} />
           : (
             <div>
               {!projects.length && <p className="muted small">No projects yet. Start in 🔎 Discovery House: record a recitation source (link, reciter, surah and ayahs), then open it as a project.</p>}
