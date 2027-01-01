@@ -6,7 +6,7 @@ import { RunnerHostError } from './errors.mjs';
 export const MAX_STDOUT_BYTES = 256 * 1024;
 export const MAX_STDERR_BYTES = 4096;
 export const MIN_TIMEOUT_MS = 10;
-export const MAX_TIMEOUT_MS = 60000;
+export const MAX_TIMEOUT_MS = 180000; // Side Hustle clip job (download + encode) may run longer
 
 export function runProcess({
   cmd,
