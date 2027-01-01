@@ -76,7 +76,7 @@ async function requestJson(path, init = {}) {
     let json = null;
     try { json = await res.json(); } catch { /* non-JSON */ }
     if (!res.ok || !json || json.ok === false) {
-      return { ok: false, error: json?.error || `http_${res.status}`, message: json?.message || json?.error || `Request failed (HTTP ${res.status}).` };
+      return { ok: false, error: json?.error || `http_${res.status}`, code: json?.error || null, message: json?.message || json?.error || `Request failed (HTTP ${res.status}).` };
     }
     return { ok: true, ...json };
   } catch (err) {
@@ -106,7 +106,13 @@ export function makeHustleIo() {
     },
     createPost: async ({ channelId, assetId, text, mode }) => {
       const r = await postJson('api/buffer/posts', { channelId, text, mode: mode || 'queue', assets: [{ kind: 'video', id: assetId }] });
-      return r.ok && r.post?.id ? { ok: true, post: r.post } : { ok: false, error: r.message || r.error || 'Buffer refused the post.' };
+      return r.ok && r.post?.id ? { ok: true, post: r.post } : { ok: false, error: r.message || r.error || 'Buffer refused the post.', code: r.code || null };
+    },
+    // Live count of scheduled posts per channel from Buffer (the 10-slot cap).
+    queueStatus: async () => {
+      const r = await requestJson('api/buffer/scheduled');
+      if (!r.ok) return { ok: false, error: r.message || r.error || 'Could not read Buffer’s queue.' };
+      return { ok: true, perChannel: r.perChannel && typeof r.perChannel === 'object' ? r.perChannel : {}, cap: Number(r.scheduledCap) || 10 };
     },
   };
 }
