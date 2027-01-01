@@ -119,15 +119,23 @@ export async function resolveBufferOrgId(env, fetchImpl = fetch) {
   return { organizationId: organizations[0].id, organizations };
 }
 
-const CHANNELS_QUERY = `query GetChannels($organizationId: String!) {
-  channels(input: { organizationId: $organizationId }) {
-    id name displayName service avatar isQueuePaused
-  }
-}`;
+// Buffer's docs pass organizationId as an inline GraphQL literal rather than a
+// variable, so we validate it strictly and inline it (never interpolate raw input).
+const ORG_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+export function orgIdLiteral(organizationId) {
+  const id = String(organizationId || '');
+  if (!ORG_ID_RE.test(id)) throw new BufferError('buffer_bad_request', 'The Buffer organization id is not valid.', 400);
+  return `"${id}"`;
+}
 
 export async function listBufferChannels(env, { organizationId } = {}, fetchImpl = fetch) {
   const org = organizationId || (await resolveBufferOrgId(env, fetchImpl)).organizationId;
-  const data = await bufferGraphQL(env, CHANNELS_QUERY, { organizationId: org }, fetchImpl);
+  const query = `query GetChannels {
+  channels(input: { organizationId: ${orgIdLiteral(org)} }) {
+    id name displayName service avatar isQueuePaused
+  }
+}`;
+  const data = await bufferGraphQL(env, query, {}, fetchImpl);
   const channels = (data.channels || []).filter(c => c && typeof c.id === 'string').map(c => ({
     id: c.id,
     name: String(c.name || c.displayName || c.id),
@@ -141,15 +149,14 @@ export async function listBufferChannels(env, { organizationId } = {}, fetchImpl
 }
 
 // ── scheduled posts (also the source of truth for the 10-per-channel cap) ───
-const SCHEDULED_QUERY = `query GetScheduledPosts($organizationId: String!) {
-  posts(input: { organizationId: $organizationId, sort: [{ field: dueAt, direction: asc }, { field: createdAt, direction: desc }], filter: { status: [scheduled] } }) {
+export async function listBufferScheduledPosts(env, { organizationId } = {}, fetchImpl = fetch) {
+  const org = organizationId || (await resolveBufferOrgId(env, fetchImpl)).organizationId;
+  const query = `query GetScheduledPosts {
+  posts(input: { organizationId: ${orgIdLiteral(org)}, sort: [{ field: dueAt, direction: asc }, { field: createdAt, direction: desc }], filter: { status: [scheduled] } }) {
     edges { node { id text channelId dueAt status createdAt } }
   }
 }`;
-
-export async function listBufferScheduledPosts(env, { organizationId } = {}, fetchImpl = fetch) {
-  const org = organizationId || (await resolveBufferOrgId(env, fetchImpl)).organizationId;
-  const data = await bufferGraphQL(env, SCHEDULED_QUERY, { organizationId: org }, fetchImpl);
+  const data = await bufferGraphQL(env, query, {}, fetchImpl);
   const edges = data.posts?.edges || [];
   const posts = edges.map(e => e?.node).filter(n => n && n.id).map(n => ({
     id: String(n.id), channelId: String(n.channelId || ''), text: String(n.text || '').slice(0, 200),
