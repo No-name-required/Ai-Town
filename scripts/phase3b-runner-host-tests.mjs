@@ -1,5 +1,6 @@
 // Phase 3B runner host tests — M0 (auth + manifest + health), M1 (Python jobs) and M2 (FFmpeg jobs).
 // Runs with plain Node:  node scripts/phase3b-runner-host-tests.mjs
+// (sections 9-11 live in scripts/phase3b-runner-host-tests-m3.mjs)
 //
 // Labels: [UNIT] pure functions; [REAL LOCAL] an actual runner host process, actual Python/FFmpeg
 // child processes, a throwaway media HTTP server and real HTTP on 127.0.0.1. Nothing here touches
@@ -17,6 +18,12 @@ import {
   MEDIA_PRESETS, MEDIA_PRESET_IDS, MAX_MEDIA_OUTPUT_BYTES, FFMPEG_PROBE_TOOL_ID, FFMPEG_TRANSCODE_TOOL_ID,
   parseMediaAllow, validateProbeArgs, validateTranscodeArgs, summarizeProbe, runFfmpegTranscode,
 } from '../runner/media.mjs';
+import * as host from '../src/runner-host.js';
+import * as runner from '../src/runner.js';
+import worker from '../src/worker.js';
+import * as tools from '../src/tools.js';
+import * as store from '../src/store.js';
+import { createHmac, createHash } from 'node:crypto';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER = path.join(ROOT, 'runner', 'server.mjs');
@@ -311,7 +318,6 @@ try {
   const deep = []; let cur = deep; for (let i = 0; i < 80; i++) { const next = []; cur.push(next); cur = next; }
   r = await runCall(base, 'py.script', 'json_stats', { data: deep });
   check('REAL LOCAL', 'json_stats rejects data nested deeper than 64 levels → 400 invalid_args', r.status === 400 && r.json?.error === 'invalid_args' && /nested deeper/.test(r.json?.message || ''), `${r.status} ${r.json?.message}`);
-
   r = await runCall(base, 'py.script', 'csv_summary', { csv: 'name,score\nAda,91.5\nBob,78\nCy,\n' });
   const c = r.json?.result?.result;
   check('REAL LOCAL', 'csv_summary → rows 3, columns 2, headers name/score', r.status === 200 && c?.rows === 3 && c?.columns === 2 && JSON.stringify(c?.headers) === JSON.stringify(['name', 'score']), JSON.stringify(c && { rows: c.rows, columns: c.columns, headers: c.headers }));
@@ -471,7 +477,6 @@ try {
   check('REAL LOCAL', 'test fixture: generated a 2 s MP4 (testsrc + sine) and a 3 s MP3 locally', mk1.code === 0 && mk2.code === 0, `exit ${mk1.code}/${mk2.code}`);
   const clipBytes = await readFile(clipPath);
   const toneBytes = await readFile(tonePath);
-
   let clipHits = 0;
   mediaServer = createServer((req, res) => {
     const sendBuf = (buf, type) => { res.writeHead(200, { 'content-type': type, 'content-length': String(buf.length) }); res.end(buf); };
@@ -607,8 +612,21 @@ try {
   if (sampleDir) { try { await rm(sampleDir, { recursive: true, force: true }); } catch {} }
 }
 
+// ── 9-11. Worker host client, Worker wiring, Worker → runner host e2e (second module keeps each file manageable) ──
+const { runM3Tests } = await import('./phase3b-runner-host-tests-m3.mjs');
+await runM3Tests({
+  check, section,
+  setTitle: (t) => { titleNow = t; },
+  startServer, call, runCall, SECRET, OTHER_SECRET, ROOT, SERVER, BOOTSTRAP,
+  host, runner, worker, tools, store,
+  signHeaders, signatureFor, verifyRequest, manifest, validateScriptArgs, runPythonJob, PY_SCRIPTS, runJob,
+  MEDIA_PRESETS, MEDIA_PRESET_IDS, MAX_MEDIA_OUTPUT_BYTES, FFMPEG_PROBE_TOOL_ID, FFMPEG_TRANSCODE_TOOL_ID,
+  parseMediaAllow, validateProbeArgs, validateTranscodeArgs, summarizeProbe, runFfmpegTranscode,
+  runProcess, createHmac, createHash, spawn, createServer, mkdtemp, readFile, rm, writeFile, tmpdir, path, fileURLToPath,
+});
+
 // ── summary ────────────────────────────────────────────────────────────────
-console.log(`\n════ Phase 3B runner host tests (M0–M2): ${passed}/${passed + failed} passed (${realCount} real-local, ${unitCount} unit) ════`);
+console.log(`\n════ Phase 3B runner host tests (M0–M3): ${passed}/${passed + failed} passed (${realCount} real-local, ${unitCount} unit) ════`);
 if (failed) {
   console.log('FAILED:');
   for (const f of failedList) console.log('  - ' + f);
