@@ -137,6 +137,28 @@ unprivileged `node` user, and has a `/v1/health` HEALTHCHECK. Deploy it on any c
 (Fly.io Machines, Render, Railway, or Cloudflare Containers), terminate TLS there, then set
 `RUNNER_HOST_URL` and `RUNNER_HOST_SECRET` as Cloudflare Worker secrets.
 
+## Render (free Docker web service)
+
+`render.yaml` at the repo root is a blueprint for a Free Docker web service (`rootDir: runner`,
+health check `/v1/health`). Dashboard → **New → Blueprint** → pick the repo → confirm the **Free**
+instance. Render prompts for `RUNNER_HOST_SECRET` (it is `sync: false`, so nothing secret lives in
+this repo) and for the optional `RUNNER_MEDIA_ALLOW`. No card, no persistent disk, no background
+worker.
+
+Port: Render sets `PORT=10000` and routes to it. The blueprint also sets `RUNNER_HOST_PORT=10000`;
+`server.mjs` falls back to `PORT` when `RUNNER_HOST_PORT` is unset, and always binds `0.0.0.0`.
+
+Free-tier behaviour to expect (not a bug):
+
+- The service **spins down after 15 minutes without inbound traffic** and takes about a minute to
+  wake. The Worker's manifest probe gives up after 6 s and a run after 25 s, so the first request
+  after a sleep reports the host as offline (`runner_host_unreachable`) instead of hanging. A
+  second attempt once the service is awake succeeds.
+- 512 MB RAM / shared CPU: Python jobs stay well inside it (the bootstrap caps address space at
+  256 MB); long FFmpeg transcodes can hit the 20 s job timeout and answer `runner_timeout`.
+- The filesystem is ephemeral: jobs only write to per-run temp directories that are deleted after
+  each run. Nothing persistent is stored, so a restart or sleep loses nothing.
+
 ## Connecting the Worker (M3)
 
 The Worker (`src/runner-host.js`) signs every host request with HMAC-SHA256 and talks to the host
