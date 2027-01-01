@@ -318,6 +318,7 @@ try {
   const deep = []; let cur = deep; for (let i = 0; i < 80; i++) { const next = []; cur.push(next); cur = next; }
   r = await runCall(base, 'py.script', 'json_stats', { data: deep });
   check('REAL LOCAL', 'json_stats rejects data nested deeper than 64 levels → 400 invalid_args', r.status === 400 && r.json?.error === 'invalid_args' && /nested deeper/.test(r.json?.message || ''), `${r.status} ${r.json?.message}`);
+
   r = await runCall(base, 'py.script', 'csv_summary', { csv: 'name,score\nAda,91.5\nBob,78\nCy,\n' });
   const c = r.json?.result?.result;
   check('REAL LOCAL', 'csv_summary → rows 3, columns 2, headers name/score', r.status === 200 && c?.rows === 3 && c?.columns === 2 && JSON.stringify(c?.headers) === JSON.stringify(['name', 'score']), JSON.stringify(c && { rows: c.rows, columns: c.columns, headers: c.headers }));
@@ -477,6 +478,7 @@ try {
   check('REAL LOCAL', 'test fixture: generated a 2 s MP4 (testsrc + sine) and a 3 s MP3 locally', mk1.code === 0 && mk2.code === 0, `exit ${mk1.code}/${mk2.code}`);
   const clipBytes = await readFile(clipPath);
   const toneBytes = await readFile(tonePath);
+
   let clipHits = 0;
   mediaServer = createServer((req, res) => {
     const sendBuf = (buf, type) => { res.writeHead(200, { 'content-type': type, 'content-length': String(buf.length) }); res.end(buf); };
