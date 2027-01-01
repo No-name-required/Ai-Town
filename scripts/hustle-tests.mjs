@@ -5,6 +5,9 @@ import assert from 'node:assert/strict';
 import * as H from '../src/hustle.js';
 import * as Y from '../src/youtube.js';
 import worker from '../src/worker.js';
+import { stepHustle, runHustle } from '../src/hustle-loop.js';
+import * as ClipJob from '../runner/clip.mjs';
+import * as Host from '../src/runner-host.js';
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -466,6 +469,216 @@ await ta('Worker: /api/youtube/search returns verified candidates, rejects cross
     assert.equal(j.candidates[0].videoId, 'AAAAAAAAAAA');
     assert.equal(JSON.stringify(j).includes(YT_ENV.YOUTUBE_API_KEY), false);
   } finally { globalThis.fetch = realFetch; }
+});
+
+
+// ── Captions from the candidate's own title/description ─────────────────────
+const REF = (title, description = '') => H.findSurahReference(`${title}\n${description}`);
+t('caption: reads “Surah Ar-Rahman 55:1-13” as Ar-Rahman 55:1–13', () => {
+  const r = REF('Surah Ar-Rahman 55:1-13 | Beautiful Recitation');
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.text, 'Ar-Rahman 55:1–13');
+  assert.equal(r.surah, 55); assert.equal(r.ayahFrom, 1); assert.equal(r.ayahTo, 13);
+});
+t('caption: reads a single ayah and other spellings', () => {
+  assert.equal(REF('Surah Al-Baqarah 2:255 (Ayatul Kursi)').text, 'Al-Baqarah 2:255');
+  assert.equal(REF('Surah Yasin 36:1-12').text, 'Ya-Sin 36:1–12');
+  assert.equal(REF('Surah 36:1-12').text, 'Ya-Sin 36:1–12');
+  assert.equal(REF('Al-Mulk 67:1 – 5').text, 'Al-Mulk 67:1–5');
+  assert.equal(REF('Surah Ar-Rahman 55:1–13').text, 'Ar-Rahman 55:1–13');
+});
+t('caption: a named surah alone becomes the full surah range', () => {
+  const r = REF('Surah Al-Mulk — full surah');
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.text, 'Al-Mulk 67:1–30');
+});
+t('caption: refuses to guess — no reference, timestamps, reciter names, conflicts, bad ranges', () => {
+  for (const title of ['Relaxing Quran recitation', 'Beautiful Quran recitation 1:05', 'Recited by Abdul Rahman', 'Recited by Muhammad | Relaxing']) {
+    assert.equal(REF(title).ok, false, title);
+  }
+  assert.equal(REF('Surah Al-Baqarah 55:1-13').ok, false); // name says 2, number says 55
+  assert.equal(REF('Surah Ar-Rahman 55:1-99').ok, false); // Ar-Rahman has 78 ayahs
+  assert.equal(REF('Surah Ar-Rahman 99:1-5').ok, false);
+  assert.equal(REF('').ok, false);
+});
+t('caption: draft carries exact reference, attribution, link, no Arabic, passes the caption rules', () => {
+  const r = H.captionFromCandidate({ ...CAND, title: 'Surah Ar-Rahman 55:1-13', description: '', channelTitle: 'Example Recitation' });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.caption.reference, 'Ar-Rahman 55:1–13');
+  assert.ok(r.caption.text.includes('Ar-Rahman 55:1–13'));
+  assert.ok(r.caption.text.includes('Example Recitation'));
+  assert.ok(r.caption.text.includes(CAND.url));
+  assert.equal(/[\u0600-\u06FF]/.test(r.caption.text), false);
+  assert.equal(H.checkCaption(r.caption).ok, true);
+  assert.ok(r.caption.text.length <= H.CAPTION_MAX);
+  assert.equal(H.captionFromCandidate({ ...CAND, title: 'Beautiful recitation', description: '' }).ok, false);
+});
+t('caption: planCut picks a 30–60 s whole-second cut inside the video', () => {
+  assert.deepEqual(H.planCut({ durationSec: 35.4 }), { startSec: 0, durationSec: 35 });
+  assert.deepEqual(H.planCut({ durationSec: 400 }), { startSec: 0, durationSec: 60 });
+  assert.equal(H.planCut({ durationSec: 20 }), null);
+});
+
+// ── Manager loop with mocked io ─────────────────────────────────────────────
+const cand2 = { ...CAND, title: 'Surah Ar-Rahman 55:1-13', description: 'Surah Ar-Rahman 55:1-13 recited beautifully.' };
+const loopBase = () => H.setChannels(H.addTask(H.emptyHustleState(), { title: 'Loop clip' }).state, CHANNELS).state;
+function mockIo(over = {}) {
+  const calls = { search: 0, clip: 0, upload: 0, post: [], saves: [] };
+  const store = new Map();
+  const io = {
+    calls,
+    search: async () => ({ ok: true, candidates: [cand2] }),
+    clip: async (a) => ({ ok: true, clip: { mime: 'video/mp4', bytes: 2_000_000, width: 720, height: 1280, durationSec: a.durationSec, hasAudio: true, base64: CLIP_BYTES2, filename: `clip-${a.videoId}.mp4` } }),
+    saveClip: async (id, b64) => { calls.saves.push([id, b64.length]); store.set(id, b64); },
+    loadClip: async (id) => store.get(id) || null,
+    upload: async () => ({ ok: true, assetId: 'asset-1' }),
+    createPost: async ({ platform, channelId }) => ({ ok: true, post: { id: `post-${platform}`, status: 'scheduled', dueAt: null, channelId } }),
+  };
+  const wrapped = { ...io };
+  for (const k of ['search', 'clip', 'upload']) {
+    wrapped[k] = async (a) => { calls[k]++; return (over[k] || io[k])(a); };
+  }
+  if (over.createPost) wrapped.createPost = async (a) => { calls.post.push(a.platform); return over.createPost(a, calls.post.length); };
+  else wrapped.createPost = async (a) => { calls.post.push(a.platform); return io.createPost(a); };
+  if (over.loadClip) wrapped.loadClip = over.loadClip;
+  if (over.noStore) { wrapped.loadClip = async () => null; wrapped.saveClip = async () => {}; }
+  return wrapped;
+}
+const CLIP_BYTES2 = Buffer.alloc(2_000_000, 2).toString('base64');
+
+await ta('loop: research → edit → caption → approval request, then waits for the user', async () => {
+  const io = mockIo();
+  const r = await runHustle(loopBase(), io);
+  const item = r.state.items[0];
+  assert.equal(item.stage, 'awaiting_approval');
+  assert.equal(item.candidate.videoId, cand2.videoId);
+  assert.equal(item.caption.reference, 'Ar-Rahman 55:1–13');
+  assert.equal(item.clip.base64, undefined); // bytes are never kept in stored state
+  assert.equal(io.calls.search, 1); assert.equal(io.calls.clip, 1);
+  assert.equal(io.calls.saves.length, 1);
+  assert.equal(io.calls.upload + io.calls.post.length, 0);
+  const again = await stepHustle(r.state, io);
+  assert.equal(again.action, 'await_approval'); assert.equal(again.done, true);
+  assert.equal(io.calls.clip, 1);
+});
+await ta('loop: after one approval the Poster uploads once and schedules all three channels', async () => {
+  const io = mockIo();
+  const r1 = await runHustle(loopBase(), io);
+  const id = r1.state.items[0].id;
+  const ap = H.decideApproval(r1.state, id, 'approved');
+  assert.equal(ap.ok, true, ap.error);
+  const r2 = await runHustle(ap.state, io);
+  const item = r2.state.items[0];
+  assert.equal(item.stage, 'posted');
+  assert.equal(item.posts.length, 3);
+  assert.deepEqual(item.posts.map((p) => p.platform).sort(), ['instagram', 'pinterest', 'tiktok']);
+  assert.ok(item.posts.every((p) => p.status === 'scheduled' && p.postId));
+  assert.equal(io.calls.upload, 1);
+  assert.equal(io.calls.post.length, 3);
+  assert.equal(item.assetId, 'asset-1');
+});
+await ta('loop: every Buffer post fails → failed, Manager retries and recovers without re-uploading', async () => {
+  const io = mockIo({ createPost: (a, n) => (n <= 3 ? { ok: false, error: 'buffer_rate_limited' } : { ok: true, post: { id: `post-${a.platform}`, status: 'scheduled' } }) });
+  const r1 = await runHustle(loopBase(), io);
+  const id = r1.state.items[0].id;
+  const ap = H.decideApproval(r1.state, id, 'approved');
+  const r2 = await stepHustle(ap.state, io); // one posting attempt: all three channels fail
+  assert.equal(r2.ok, false);
+  assert.equal(r2.state.items[0].stage, 'failed');
+  assert.equal(r2.state.items[0].posts.every((p) => p.status === 'failed'), true);
+  const r3 = await runHustle(r2.state, io); // Manager retries the failed channels
+  assert.equal(r3.state.items[0].stage, 'posted');
+  assert.equal(io.calls.upload, 1); // asset reused
+  assert.equal(io.calls.post.length, 6);
+});
+await ta('loop: a blocked Researcher search stops after the allowed attempts', async () => {
+  const io = mockIo({ search: () => ({ ok: false, error: 'youtube_not_configured' }) });
+  let s = loopBase();
+  for (let i = 0; i < 3; i++) s = (await stepHustle(s, io)).state;
+  const item = s.items[0];
+  assert.equal(item.stage, 'failed');
+  assert.match(item.error, /youtube_not_configured/);
+  const r = await stepHustle(s, io);
+  assert.equal(r.action, 'idle');
+  assert.equal(io.calls.search, 3);
+});
+await ta('loop: a caption that cannot be drafted stops honestly and waits for a human caption', async () => {
+  const io = mockIo({ search: async () => ({ ok: true, candidates: [{ ...CAND, title: 'Beautiful Quran recitation', description: '' }] }) });
+  const r = await runHustle(loopBase(), io);
+  const item = r.state.items[0];
+  assert.equal(item.stage, 'clip_ready');
+  assert.match(r.steps[r.steps.length - 1].error, /No surah\/ayah reference/);
+  assert.ok(item.clip && !item.clip.base64);
+  const again = await stepHustle(r.state, io);
+  assert.equal(again.stuck, true); // does not spin
+  // a human caption unlocks it
+  const set = H.setCaption(r.state, item.id, CAPTION);
+  assert.equal(set.ok, true, set.error);
+  const r3 = await runHustle(set.state, io);
+  assert.equal(r3.state.items[0].stage, 'awaiting_approval');
+});
+await ta('loop: after a reload (no clip bytes) posting asks for a re-edit instead of uploading nothing', async () => {
+  const io = mockIo({ noStore: true });
+  const r1 = await runHustle(loopBase(), io);
+  const id = r1.state.items[0].id;
+  const ap = H.decideApproval(r1.state, id, 'approved');
+  const r2 = await stepHustle(ap.state, io); // loadClip returns null
+  assert.equal(r2.ok, false); assert.equal(r2.needsReedit, true);
+  assert.equal(r2.state.items[0].stage, 'approved');
+  assert.equal(io.calls.upload, 0);
+  const re = H.reopenForEdit(r2.state, id);
+  assert.equal(re.ok, true, re.error);
+  assert.equal(re.state.items[0].stage, 'candidate_ready');
+  const r3 = await runHustle(re.state, io);
+  assert.equal(r3.state.items[0].stage, 'awaiting_approval');
+  assert.equal(io.calls.clip, 2);
+});
+await ta('loop: stored clip bytes (from the clip store) are used after a reload', async () => {
+  const io0 = mockIo();
+  const r0 = await runHustle(loopBase(), io0);
+  const io = mockIo({ loadClip: async () => CLIP_BYTES2 });
+  const r1 = r0;
+  const ap = H.decideApproval(r1.state, r1.state.items[0].id, 'approved');
+  const r2 = await runHustle(ap.state, io);
+  assert.equal(r2.state.items[0].stage, 'posted');
+  assert.equal(io.calls.upload, 1);
+});
+await ta('loop: the Manager never posts without the user’s approval', async () => {
+  const io = mockIo();
+  const r1 = await runHustle(loopBase(), io);
+  for (let i = 0; i < 3; i++) await runHustle(r1.state, io);
+  assert.equal(io.calls.upload, 0); assert.equal(io.calls.post.length, 0);
+});
+
+// ── Runner clip job (validation / manifest only; no download here) ──────────
+t('clip job: validates video id, start and 30–60 s duration', () => {
+  assert.deepEqual(ClipJob.validateClipArgs({ videoId: 'dQw4w9WgXcQ', startSec: 0, durationSec: 45 }), []);
+  assert.ok(ClipJob.validateClipArgs({ videoId: 'not a url', startSec: 0, durationSec: 45 }).length);
+  assert.ok(ClipJob.validateClipArgs({ videoId: 'dQw4w9WgXcQ', startSec: 0, durationSec: 20 }).length);
+  assert.ok(ClipJob.validateClipArgs({ videoId: 'dQw4w9WgXcQ', startSec: 0, durationSec: 61 }).length);
+  assert.ok(ClipJob.validateClipArgs({ videoId: 'dQw4w9WgXcQ', startSec: -1, durationSec: 45 }).length);
+  assert.ok(ClipJob.validateClipArgs({ videoId: 'dQw4w9WgXcQ', startSec: 0, durationSec: 45, url: 'https://evil' }).length);
+  assert.ok(ClipJob.validateClipArgs(null).length);
+});
+t('clip job: manifest fits the Worker host rules (clip prefix, runner-clip runtime, 720×1280, 12 MB)', () => {
+  const m = ClipJob.clipManifest();
+  assert.equal(m.id, 'clip.youtube');
+  assert.equal(m.runtime, 'runner-clip');
+  assert.equal(Host.HOST_TOOL_ID_RE.test(m.id), true);
+  assert.ok(Host.HOST_RUNTIMES.includes(m.runtime));
+  const clean = Host.sanitizeHostTool({ ...m, timeoutMs: 999999 });
+  assert.ok(clean, 'manifest sanitized');
+  assert.equal(clean.runtime, 'runner-clip');
+  assert.ok(clean.timeoutMs <= Host.HOST_MAX_TIMEOUT_MS);
+  assert.equal(clean.inputSchema.required.join(','), 'videoId,startSec,durationSec');
+  assert.equal(ClipJob.CLIP_SPEC.width, 720); assert.equal(ClipJob.CLIP_SPEC.height, 1280);
+  assert.equal(ClipJob.CLIP_SPEC.maxBytes, 12 * 1024 * 1024);
+});
+t('clip job: host keeps rejecting unknown ids and the reply cap covers a 12 MB clip', () => {
+  assert.equal(Host.HOST_TOOL_ID_RE.test('clip.runscript'), true); // id shape only; the host's fixed catalogue decides
+  assert.equal(Host.HOST_TOOL_ID_RE.test('shell.exec'), false);
+  assert.ok(Host.MAX_HOST_RESPONSE_CHARS >= 16 * 1024 * 1024);
+  assert.equal(Host.HOST_MAX_TIMEOUT_MS, 180000);
 });
 
 // ── summary ──────────────────────────────────────────────────────────────────
