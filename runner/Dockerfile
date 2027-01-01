@@ -1,10 +1,14 @@
-# Pixelton runner host — Phase 3B (M0/M1: Python jobs, M2: FFmpeg jobs)
+# Pixelton runner host — Phase 3B (M0/M1: Python jobs, M2: FFmpeg jobs) + Side Hustle clip jobs
 FROM node:22-bookworm-slim
 
 # Python 3 for the registered job scripts (bootstrap uses only the standard library) and FFmpeg
-# (ffmpeg + ffprobe from Debian, which includes libx264 and libmp3lame).
+# (ffmpeg + ffprobe from Debian, which includes libx264 and libmp3lame), plus yt-dlp (pinned
+# standalone release) for the Side Hustle Editor's clip.youtube job.
+ENV YTDLP_VERSION=2026.12.12
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 ffmpeg ca-certificates \
+    && apt-get install -y --no-install-recommends python3 ffmpeg ca-certificates curl \
+    && curl -fsSL -o /usr/local/bin/yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp" \
+    && chmod +x /usr/local/bin/yt-dlp \
     && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production \
@@ -13,7 +17,7 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 COPY package.json ./
-COPY auth.mjs errors.mjs process.mjs media.mjs jobs.mjs server.mjs ./
+COPY auth.mjs errors.mjs process.mjs media.mjs clip.mjs jobs.mjs server.mjs ./
 COPY scripts ./scripts
 
 # Run as the unprivileged "node" user that ships with the base image.
