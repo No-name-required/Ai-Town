@@ -320,6 +320,83 @@ t('Buffer Free cap: the 10th scheduled post per channel blocks the 11th', () => 
   assert.equal(plan.pending.some(p => p.platform === 'pinterest'), true);
 });
 
+t('queue: Buffer’s live count overrides our own records; a sent post frees its slot', () => {
+  let { state, id } = toApproved();
+  const other = H.addTask(state, {}); state = other.state;
+  const many = Array.from({ length: 10 }, (_, i) => ({ platform: 'tiktok', channelId: 'ch-tt', postId: `old-${i}`, status: 'scheduled' }));
+  const full = { ...state, items: state.items.map(x => x.id === other.item.id ? { ...x, posts: many } : x) };
+  assert.equal(H.postingPlan(full, id).blocked.find(b => b.platform === 'tiktok').queueFull, true);
+  // published ('sent') posts no longer hold a queue slot
+  const sent = { ...full, items: full.items.map(x => x.id === other.item.id ? { ...x, posts: many.map(p => ({ ...p, status: 'sent' })) } : x) };
+  assert.equal(H.scheduledCount(sent, 'ch-tt'), 0);
+  assert.equal(H.postingPlan(sent, id).pending.some(p => p.platform === 'tiktok'), true);
+  // Buffer says TikTok has 9/10 and Pinterest 4/10 → slots are free; Instagram is still full
+  const checked = H.recordQueueCheck(full, { perChannel: { 'ch-tt': 9, 'ch-ig': 10, 'ch-pin': 4 }, cap: 10 }, new Date('2026-01-01T10:00:00Z'));
+  assert.equal(checked.ok, true);
+  assert.equal(H.channelScheduled(checked.state, 'ch-tt'), 9);
+  assert.equal(H.channelScheduled(checked.state, 'ch-ig'), 10);
+  assert.equal(H.channelScheduled(checked.state, 'ch-none'), 0); // live check ran: a channel not listed has nothing scheduled
+  const plan = H.postingPlan(checked.state, id);
+  assert.equal(plan.pending.some(p => p.platform === 'tiktok'), true);
+  assert.equal(plan.pending.some(p => p.platform === 'pinterest'), true);
+  assert.equal(plan.pending.some(p => p.platform === 'instagram'), false);
+  assert.equal(plan.blocked.find(b => b.platform === 'instagram').queueFull, true);
+  assert.deepEqual(checked.free, ['ch-tt', 'ch-pin']);
+  assert.deepEqual(checked.full, ['ch-ig']);
+  assert.match(checked.note, /free slot/i);
+});
+
+t('queue: a full queue is checked again only after 24 h; a failed check retries after 1 h', () => {
+  const { state } = toApproved();
+  assert.equal(H.queueRecheckDue(state, new Date('2026-01-01T10:00:00Z')), true); // never checked
+  const checked = H.recordQueueCheck(state, { perChannel: { 'ch-tt': 10, 'ch-ig': 10, 'ch-pin': 10 }, cap: 10 }, new Date('2026-01-01T10:00:00Z')).state;
+  assert.equal(H.queueRecheckDue(checked, new Date('2026-01-02T09:59:59Z')), false);
+  assert.equal(H.queueRecheckDue(checked, new Date('2026-01-02T10:00:00Z')), true);
+  assert.equal(H.queueNextCheckAt(checked), '2026-01-02T10:00:00.000Z');
+  const fail = H.failQueueCheck(checked, 'network down', new Date('2026-01-02T10:00:00Z'));
+  assert.equal(fail.ok, false);
+  assert.equal(H.queueRecheckDue(fail.state, new Date('2026-01-02T10:59:59Z')), false);
+  assert.equal(H.queueRecheckDue(fail.state, new Date('2026-01-02T11:00:00Z')), true);
+  assert.equal(H.queueNextCheckAt(fail.state), '2026-01-02T11:00:00.000Z');
+  assert.equal(fail.state.bufferQueue.error, 'network down');
+  // the saved state keeps the queue record; junk is dropped
+  const round = H.normHustleState(JSON.parse(JSON.stringify(fail.state)));
+  assert.equal(round.bufferQueue.error, 'network down');
+  assert.equal(round.bufferQueue.perChannel['ch-tt'], 10);
+  const junk = H.normHustleState({ bufferQueue: { checkedAt: 'nope', perChannel: { 'ch-x': 'many', '': 3 }, cap: -5 } });
+  assert.equal(junk.bufferQueue.checkedAt, null);
+  assert.deepEqual(junk.bufferQueue.perChannel, {});
+  assert.equal(junk.bufferQueue.cap, 10);
+});
+
+t('queue: an approved clip waiting for a slot asks for a check when due, else waits with the next check time', () => {
+  const { state, id } = toApproved();
+  const fullQ = H.recordQueueCheck(state, { perChannel: { 'ch-tt': 10, 'ch-ig': 10, 'ch-pin': 10 }, cap: 10 }, new Date('2026-01-01T10:00:00Z')).state;
+  const w = H.nextAction(fullQ, new Date('2026-01-01T12:00:00Z'));
+  assert.equal(w.type, 'wait');
+  assert.equal(w.queueFull, true);
+  assert.equal(w.itemId, id);
+  assert.equal(w.nextCheckAt, '2026-01-02T10:00:00.000Z');
+  assert.match(w.detail, /Next check/);
+  const due = H.nextAction(fullQ, new Date('2026-01-02T10:00:01Z'));
+  assert.equal(due.type, 'check_queue');
+  assert.equal(due.itemId, id);
+  // a full queue does not stop the crew from preparing the next clip
+  const withNext = H.addTask(fullQ, { title: 'Next clip' }).state;
+  assert.equal(H.nextAction(withNext, new Date('2026-01-01T12:00:00Z')).type, 'research');
+  // ten of our own scheduled posts per channel (no live check yet) also trigger the check
+  const localFull = { ...state, items: [{ ...state.items[0], stage: 'posting', posts: [] }, ...['ch-tt', 'ch-ig', 'ch-pin'].map(ch => ({ id: `x-${ch}`, taskId: 'SH-X', stage: 'posted', posts: Array.from({ length: 10 }, (_, i) => ({ platform: 'tiktok', channelId: ch, postId: `${ch}-${i}`, status: 'scheduled' })) }))] };
+  const lf = H.nextAction(localFull, new Date('2026-01-01T10:00:00Z'));
+  assert.equal(lf.type, 'check_queue');
+  assert.equal(lf.queueFull, true);
+  // once a slot is known to be free, the Poster can post again
+  const freed = H.recordQueueCheck(fullQ, { perChannel: { 'ch-tt': 9, 'ch-ig': 10, 'ch-pin': 10 }, cap: 10 }, new Date('2026-01-02T10:00:01Z')).state;
+  const post = H.nextAction(freed, new Date('2026-01-02T10:00:01Z'));
+  assert.equal(post.type, 'post');
+  assert.deepEqual(post.platforms.map(p => p.platform), ['tiktok']);
+  assert.equal(post.blocked.every(b => b.queueFull), true);
+});
+
 t('posting failure: all channels fail → failed; Manager retries and can recover', () => {
   let { state, id } = toApproved();
   state = H.beginPosting(state, id).state;
@@ -523,7 +600,7 @@ t('caption: planCut picks a 30–60 s whole-second cut inside the video', () => 
 const cand2 = { ...CAND, title: 'Surah Ar-Rahman 55:1-13', description: 'Surah Ar-Rahman 55:1-13 recited beautifully.' };
 const loopBase = () => H.setChannels(H.addTask(H.emptyHustleState(), { title: 'Loop clip' }).state, CHANNELS).state;
 function mockIo(over = {}) {
-  const calls = { search: 0, clip: 0, upload: 0, post: [], saves: [] };
+  const calls = { search: 0, clip: 0, upload: 0, queue: 0, post: [], saves: [] };
   const store = new Map();
   const io = {
     calls,
@@ -533,6 +610,7 @@ function mockIo(over = {}) {
     loadClip: async (id) => store.get(id) || null,
     upload: async () => ({ ok: true, assetId: 'asset-1' }),
     createPost: async ({ platform, channelId }) => ({ ok: true, post: { id: `post-${platform}`, status: 'scheduled', dueAt: null, channelId } }),
+    queueStatus: async () => ({ ok: true, perChannel: {}, cap: 10 }),
   };
   const wrapped = { ...io };
   for (const k of ['search', 'clip', 'upload']) {
@@ -540,6 +618,8 @@ function mockIo(over = {}) {
   }
   if (over.createPost) wrapped.createPost = async (a) => { calls.post.push(a.platform); return over.createPost(a, calls.post.length); };
   else wrapped.createPost = async (a) => { calls.post.push(a.platform); return io.createPost(a); };
+  if (over.queueStatus) wrapped.queueStatus = async (a) => { calls.queue++; return over.queueStatus(a, calls.queue); };
+  else wrapped.queueStatus = async (a) => { calls.queue++; return io.queueStatus(a); };
   if (over.loadClip) wrapped.loadClip = over.loadClip;
   if (over.noStore) { wrapped.loadClip = async () => null; wrapped.saveClip = async () => {}; }
   return wrapped;
@@ -648,6 +728,118 @@ await ta('loop: the Manager never posts without the user’s approval', async ()
   const r1 = await runHustle(loopBase(), io);
   for (let i = 0; i < 3; i++) await runHustle(r1.state, io);
   assert.equal(io.calls.upload, 0); assert.equal(io.calls.post.length, 0);
+});
+
+await ta('loop: a full Buffer queue is checked once, waits 24 h, then fills the freed slot', async () => {
+  const io = mockIo();
+  const r1 = await runHustle(loopBase(), io);
+  const id = r1.state.items[0].id;
+  const ap = H.decideApproval(r1.state, id, 'approved');
+  const t0 = new Date('2026-01-01T10:00:00Z');
+  // Yesterday's check found 10/10 on every channel, so the 24 h wait is over and a check is due.
+  const full = { ...ap.state, bufferQueue: { checkedAt: '2025-12-31T10:00:00.000Z', failedAt: null, perChannel: { 'ch-tt': 10, 'ch-ig': 10, 'ch-pin': 10 }, cap: 10, error: null } };
+  // First check: Buffer still shows 10/10 on every channel → no post, wait for tomorrow.
+  const ioFull = mockIo({ queueStatus: () => ({ ok: true, perChannel: { 'ch-tt': 10, 'ch-ig': 10, 'ch-pin': 10 }, cap: 10 }) });
+  const r2 = await runHustle(full, ioFull, { now: t0 });
+  assert.equal(ioFull.calls.queue, 1);
+  assert.equal(ioFull.calls.post.length, 0);
+  assert.equal(ioFull.calls.upload, 0);
+  assert.equal(r2.state.items[0].stage, 'approved');
+  assert.equal(r2.state.bufferQueue.checkedAt, '2026-01-01T10:00:00.000Z');
+  assert.match(r2.steps[0].note, /still full/i);
+  // Within the 24 h: no Buffer call at all, just a wait note with the next check time.
+  const ioWait = mockIo();
+  const wait = await stepHustle(r2.state, ioWait, new Date('2026-01-01T23:59:00Z'));
+  assert.equal(wait.action, 'wait');
+  assert.equal(wait.queueFull, true);
+  assert.equal(wait.done, true);
+  assert.equal(ioWait.calls.queue, 0);
+  assert.equal(wait.note, H.nextAction(r2.state, new Date('2026-01-01T23:59:00Z')).detail);
+  // 24 h later: a slot has freed on TikTok (9/10) → the Poster fills it; the other channels are still full.
+  const ioFree = mockIo({ loadClip: io.loadClip, queueStatus: () => ({ ok: true, perChannel: { 'ch-tt': 9, 'ch-ig': 10, 'ch-pin': 10 }, cap: 10 }) });
+  const r3 = await runHustle(r2.state, ioFree, { now: new Date('2026-01-02T10:00:01Z') });
+  assert.equal(ioFree.calls.queue, 1);
+  assert.equal(ioFree.calls.upload, 1);
+  assert.deepEqual(ioFree.calls.post, ['tiktok']);
+  const item3 = r3.state.items[0];
+  assert.equal(item3.stage, 'posting'); // Instagram + Pinterest are still full
+  assert.equal(item3.posts.length, 1);
+  assert.equal(item3.posts[0].platform, 'tiktok');
+  assert.equal(item3.posts[0].status, 'scheduled');
+  assert.equal(r3.state.bufferQueue.perChannel['ch-tt'], 10);
+  // No further Buffer call until the next 24 h window.
+  const ioAgain = mockIo();
+  const again = await stepHustle(r3.state, ioAgain, new Date('2026-01-03T09:00:00Z'));
+  assert.equal(again.action, 'wait');
+  assert.equal(ioAgain.calls.queue, 0);
+  // Next day: free slots on Instagram and Pinterest → the rest is posted, no second upload, item done.
+  const ioResume = mockIo({ loadClip: io.loadClip, queueStatus: () => ({ ok: true, perChannel: { 'ch-tt': 10, 'ch-ig': 8, 'ch-pin': 7 }, cap: 10 }) });
+  const r4 = await runHustle(r3.state, ioResume, { now: new Date('2026-01-03T10:00:02Z') });
+  assert.equal(ioResume.calls.queue, 1);
+  assert.equal(ioResume.calls.upload, 0); // the Buffer asset id from the first post is reused
+  assert.deepEqual(ioResume.calls.post.slice().sort(), ['instagram', 'pinterest']);
+  assert.equal(r4.state.items[0].stage, 'posted');
+  assert.equal(r4.state.items[0].posts.length, 3);
+  assert.equal(r4.state.bufferQueue.perChannel['ch-ig'], 9);
+  assert.equal(r4.state.bufferQueue.perChannel['ch-pin'], 8);
+});
+
+await ta('loop: Buffer 409 “scheduled limit” is a queue wait, not a failed post', async () => {
+  const io = mockIo();
+  const r1 = await runHustle(loopBase(), io);
+  const ap = H.decideApproval(r1.state, r1.state.items[0].id, 'approved');
+  const t0 = new Date('2026-01-01T10:00:00Z');
+  // Our records think the channels are free, but Buffer refuses with the 10-slot limit.
+  const ioLimit = mockIo({ loadClip: io.loadClip, createPost: () => ({ ok: false, error: 'This channel already has 10 scheduled posts (Buffer Free limit).', code: 'buffer_scheduled_limit' }) });
+  const r2 = await runHustle(ap.state, ioLimit, { now: t0 });
+  assert.equal(r2.state.items[0].stage, 'posting');
+  assert.equal(r2.state.items[0].posts.length, 0); // nothing recorded as failed
+  assert.equal(r2.state.items[0].attempts.post, 1);
+  assert.equal(r2.state.bufferQueue.perChannel['ch-tt'], 10);
+  assert.equal(r2.steps[0].action, 'post');
+  assert.equal(r2.steps[0].ok, false);
+  assert.match(r2.steps[0].error, /queue is full/i);
+  assert.equal(r2.steps[r2.steps.length - 1].action, 'wait'); // then the 24 h wait starts
+  assert.equal(r2.state.bufferQueue.checkedAt, '2026-01-01T10:00:00.000Z');
+  // Within 24 h: waits, no Buffer call, not treated as a failure.
+  const ioWait = mockIo();
+  const wait = await stepHustle(r2.state, ioWait, new Date('2026-01-02T09:00:00Z'));
+  assert.equal(wait.action, 'wait');
+  assert.equal(wait.queueFull, true);
+  assert.equal(ioWait.calls.queue, 0);
+  // A day later Buffer has room again → posted into the free slot, no re-upload of the already-uploaded asset.
+  const ioFree = mockIo({ loadClip: io.loadClip, queueStatus: () => ({ ok: true, perChannel: { 'ch-tt': 9, 'ch-ig': 9, 'ch-pin': 9 }, cap: 10 }) });
+  const r3 = await runHustle(r2.state, ioFree, { now: new Date('2026-01-02T10:00:01Z') });
+  assert.equal(ioFree.calls.queue, 1);
+  assert.equal(ioFree.calls.upload, 0);
+  assert.equal(ioFree.calls.post.length, 3);
+  assert.equal(r3.state.items[0].stage, 'posted');
+});
+
+await ta('loop: a queue check that fails retries after an hour and is not treated as a post failure', async () => {
+  const io = mockIo();
+  const r1 = await runHustle(loopBase(), io);
+  const ap = H.decideApproval(r1.state, r1.state.items[0].id, 'approved');
+  const t0 = new Date('2026-01-01T10:00:00Z');
+  const full = { ...ap.state, bufferQueue: { checkedAt: '2025-12-31T10:00:00.000Z', failedAt: null, perChannel: { 'ch-tt': 10, 'ch-ig': 10, 'ch-pin': 10 }, cap: 10, error: null } };
+  const ioErr = mockIo({ queueStatus: () => ({ ok: false, error: 'network_error' }) });
+  const r2 = await runHustle(full, ioErr, { now: t0 });
+  assert.equal(ioErr.calls.queue, 1);
+  assert.equal(r2.steps[0].ok, false);
+  assert.equal(r2.state.items[0].stage, 'approved');
+  assert.equal(r2.state.bufferQueue.failedAt, '2026-01-01T10:00:00.000Z');
+  assert.equal(r2.state.bufferQueue.error, 'network_error');
+  // Not retried 20 s later — only after an hour.
+  const ioEarly = mockIo();
+  const early = await stepHustle(r2.state, ioEarly, new Date('2026-01-01T10:20:00Z'));
+  assert.equal(early.action, 'wait');
+  assert.equal(ioEarly.calls.queue, 0);
+  const ioLater = mockIo({ queueStatus: () => ({ ok: true, perChannel: { 'ch-tt': 10, 'ch-ig': 10, 'ch-pin': 10 }, cap: 10 }) });
+  const later = await stepHustle(r2.state, ioLater, new Date('2026-01-01T11:00:01Z'));
+  assert.equal(later.action, 'check_queue');
+  assert.equal(ioLater.calls.queue, 1);
+  assert.equal(later.state.bufferQueue.failedAt, null);
+  assert.equal(later.state.bufferQueue.error, null);
 });
 
 // ── Runner clip job (validation / manifest only; no download here) ──────────
