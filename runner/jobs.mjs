@@ -14,9 +14,10 @@ import {
   runFfmpegProbe,
   runFfmpegTranscode,
 } from './media.mjs';
+import { CLIP_TOOL_ID, CLIP_TIMEOUT_MS, clipManifest, runClipJob } from './clip.mjs';
 
 export const SERVICE = 'pixelton-runner';
-export const VERSION = '0.3.0';
+export const VERSION = '0.4.0';
 export const PY_SCRIPT_TOOL_ID = 'py.script';
 export const JOB_TIMEOUT_MS = 20000;
 
@@ -73,7 +74,7 @@ export function pyScriptManifest() {
 export function manifest(opts = {}) {
   const allow = opts.mediaAllow || parseMediaAllow(process.env.RUNNER_MEDIA_ALLOW || '');
   const mediaIds = [...allow.entries.keys()];
-  return { ok: true, service: SERVICE, version: VERSION, tools: [pyScriptManifest(), ...ffmpegManifests(mediaIds)] };
+  return { ok: true, service: SERVICE, version: VERSION, tools: [pyScriptManifest(), ...ffmpegManifests(mediaIds), clipManifest()] };
 }
 
 function validateValue(key, value, spec, errors) {
@@ -177,6 +178,10 @@ export async function runJob(toolId, args, opts = {}) {
   if (id === FFMPEG_TRANSCODE_TOOL_ID) {
     if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new RunnerHostError('invalid_args', '"args" must be a JSON object like { "media": "clip", "preset": "mp3-128k" }.', 400);
     return runFfmpegTranscode(args, opts);
+  }
+  if (id === CLIP_TOOL_ID) {
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new RunnerHostError('invalid_args', '"args" must be a JSON object like { "videoId": "…", "startSec": 0, "durationSec": 45 }.', 400);
+    return runClipJob(args, { ...opts, timeoutMs: CLIP_TIMEOUT_MS });
   }
   throw new RunnerHostError('unknown_tool', `No runner job handles "${id.slice(0, 64)}".`, 404);
 }
