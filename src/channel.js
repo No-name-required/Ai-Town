@@ -125,6 +125,7 @@ export function emptyChannelState() {
     version: 1,
     projects: [],
     buffer: { channels: [], lastCheckedAt: null, orgId: null, organizations: [] },
+    discoverySuggestions: [],
     history: [],
   };
 }
@@ -179,15 +180,16 @@ export function newProject(state, input, now = new Date()) {
     passage: { ...passage, approved: false },
     production: { status: 'not_started', plan: '', mediaId: null, asset: null, notes: '' },
     writing: { instagram: emptyDraft(), tiktok: emptyDraft(), pinterest: emptyDraft() },
-    qc: { auto: [], manual: {}, result: null, checkedAt: null },
+    qc: { auto: [], manual: {}, manualSource: {}, result: null, checkedAt: null },
     approval: { status: 'not_requested', by: null, at: null, note: '' },
+    agentProposals: [],
     posts: [],
     history: [{ at: now.toISOString(), kind: 'created', text: `Project ${taskId} created from source “${src.title}”.` }],
   };
   return { ok: true, project, state: { ...state, projects: [project, ...(state.projects || [])], history: logEvent(state, 'project', `Project ${taskId} opened: ${project.title}`) } };
 }
 
-function emptyDraft() { return { caption: '', hashtags: '', translation: '', translationSource: '', reference: '', status: 'empty' }; }
+function emptyDraft() { return { caption: '', hashtags: '', translation: '', translationSource: '', reference: '', arabicSource: '', draftedBy: null, status: 'empty' }; }
 
 export function updateProject(state, projectId, patch) {
   const projects = (state.projects || []).map(p => p.id === projectId ? { ...p, ...patch } : p);
@@ -373,7 +375,7 @@ export function assetFromRender({ project, mediaId, startSec = 0, facts, result 
 export function setDraft(state, projectId, platform, patch) {
   if (!PLATFORMS.includes(platform)) return state;
   const projects = (state.projects || []).map(p => p.id === projectId
-    ? pushHistory({ ...p, writing: { ...p.writing, [platform]: { ...(p.writing?.[platform] || emptyDraft()), ...patch, status: 'draft' } } }, 'writing', `Caption draft updated for ${platform}.`)
+    ? pushHistory({ ...p, writing: { ...p.writing, [platform]: { ...(p.writing?.[platform] || emptyDraft()), ...patch, draftedBy: null, status: 'draft' } } }, 'writing', `Caption draft updated for ${platform}.`)
     : p);
   return { ...state, projects };
 }
@@ -568,8 +570,9 @@ export function normChannelState(raw) {
     passage: { surah: Number(p.passage?.surah) || 0, ayahFrom: Number(p.passage?.ayahFrom) || 0, ayahTo: Number(p.passage?.ayahTo) || 0, approved: !!p.passage?.approved },
     production: { status: ['not_started', 'planning', 'rendering', 'ready', 'failed'].includes(p.production?.status) ? p.production.status : 'not_started', plan: String(p.production?.plan || ''), mediaId: p.production?.mediaId || null, asset: p.production?.asset && typeof p.production.asset === 'object' ? p.production.asset : null, notes: String(p.production?.notes || '') },
     writing: { instagram: normDraft(p.writing?.instagram), tiktok: normDraft(p.writing?.tiktok), pinterest: normDraft(p.writing?.pinterest) },
-    qc: { auto: Array.isArray(p.qc?.auto) ? p.qc.auto : [], manual: p.qc?.manual && typeof p.qc.manual === 'object' ? p.qc.manual : {}, result: p.qc?.result || null, checkedAt: p.qc?.checkedAt || null },
+    qc: { auto: Array.isArray(p.qc?.auto) ? p.qc.auto : [], manual: p.qc?.manual && typeof p.qc.manual === 'object' ? p.qc.manual : {}, manualSource: p.qc?.manualSource && typeof p.qc.manualSource === 'object' ? normManualSource(p.qc.manualSource) : {}, result: p.qc?.result || null, checkedAt: p.qc?.checkedAt || null },
     approval: { status: ['not_requested', 'requested', 'approved', 'rejected'].includes(p.approval?.status) ? p.approval.status : 'not_requested', by: p.approval?.by || null, at: p.approval?.at || null, note: String(p.approval?.note || '') },
+    agentProposals: Array.isArray(p.agentProposals) ? p.agentProposals.filter(x => x && x.id && x.kind).slice(0, 12).map(normProposal) : [],
     posts: Array.isArray(p.posts) ? p.posts.filter(x => x && x.channelId).slice(0, 60) : [],
     history: Array.isArray(p.history) ? p.history.filter(h => h && h.text).slice(0, 60) : [],
   }));
@@ -577,8 +580,43 @@ export function normChannelState(raw) {
     version: 1,
     projects,
     buffer: { channels: Array.isArray(raw.buffer?.channels) ? raw.buffer.channels.filter(c => c && c.id) : [], lastCheckedAt: raw.buffer?.lastCheckedAt || null, orgId: raw.buffer?.orgId || null, organizations: Array.isArray(raw.buffer?.organizations) ? raw.buffer.organizations : [] },
+    discoverySuggestions: Array.isArray(raw.discoverySuggestions) ? raw.discoverySuggestions.filter(x => x && x.id && x.kind === 'discovery_research').slice(0, 12).map(normProposal) : [],
     history: Array.isArray(raw.history) ? raw.history.filter(h => h && h.text).slice(0, 120) : [],
   };
 }
 function baseProjectAssigned() { return { discovery: 'Discovery House', production: 'Production House', writing: 'Writing House', quality: 'Quality Control House', publishing: 'Publishing House' }; }
-function normDraft(d) { return { caption: String(d?.caption || ''), hashtags: String(d?.hashtags || ''), translation: String(d?.translation || ''), translationSource: String(d?.translationSource || ''), reference: String(d?.reference || ''), arabicSource: d?.arabicSource === 'trusted-copy' ? 'trusted-copy' : '', status: ['empty', 'draft', 'ready'].includes(d?.status) ? d.status : 'empty' }; }
+function normDraft(d) {
+  const by = d?.draftedBy && typeof d.draftedBy === 'object' ? d.draftedBy : null;
+  return {
+    caption: String(d?.caption || ''), hashtags: String(d?.hashtags || ''), translation: String(d?.translation || ''), translationSource: String(d?.translationSource || ''), reference: String(d?.reference || ''), arabicSource: d?.arabicSource === 'trusted-copy' ? 'trusted-copy' : '',
+    draftedBy: by ? { agentId: String(by.agentId || ''), agentName: String(by.agentName || ''), model: by.model && typeof by.model === 'object' ? { provider: String(by.model.provider || ''), modelId: String(by.model.modelId || ''), name: String(by.model.name || '') } : null, simulated: !!by.simulated, at: by.at || null, proposalId: by.proposalId || null } : null,
+    status: ['empty', 'draft', 'ready'].includes(d?.status) ? d.status : 'empty',
+  };
+}
+// Agent proposals (Stage 3) are stored as plain records; anything malformed is
+// dropped rather than trusted. Applied/rejected proposals stay as history.
+function normProposal(x) {
+  const items = Array.isArray(x.items) ? x.items.filter(i => i && typeof i === 'object').slice(0, 8) : [];
+  return {
+    id: String(x.id), kind: String(x.kind), at: x.at || null,
+    agentId: String(x.agentId || ''), agentName: String(x.agentName || 'Agent'),
+    model: x.model && typeof x.model === 'object' ? { provider: String(x.model.provider || ''), modelId: String(x.model.modelId || ''), name: String(x.model.name || '') } : null,
+    simulated: !!x.simulated, platform: PLATFORMS.includes(x.platform) ? x.platform : null,
+    raw: String(x.raw || '').slice(0, 6000),
+    items, rejected: Array.isArray(x.rejected) ? x.rejected.filter(r => r && typeof r === 'object').slice(0, 8) : [],
+    missing: Array.isArray(x.missing) ? x.missing.map(String).slice(0, 12) : [],
+    errors: Array.isArray(x.errors) ? x.errors.map(String).slice(0, 4) : [],
+    status: ['pending', 'applied', 'rejected'].includes(x.status) ? x.status : 'pending',
+    appliedItem: Number.isInteger(x.appliedItem) ? x.appliedItem : null,
+    appliedAt: x.appliedAt || null, rejectedAt: x.rejectedAt || null, usedProjectId: x.usedProjectId || null,
+  };
+}
+function normManualSource(src) {
+  const out = {};
+  for (const key of Object.keys(src)) {
+    const v = src[key];
+    if (!v || typeof v !== 'object' || v.from !== 'agent') continue;
+    out[key] = { from: 'agent', agentId: String(v.agentId || ''), agentName: String(v.agentName || ''), model: v.model && typeof v.model === 'object' ? { provider: String(v.model.provider || ''), modelId: String(v.model.modelId || ''), name: String(v.model.name || '') } : null, simulated: !!v.simulated, verdict: ['pass', 'fail', 'unclear'].includes(v.verdict) ? v.verdict : 'unclear', note: String(v.note || '').slice(0, 240), at: v.at || null, acceptedBy: String(v.acceptedBy || 'user') };
+  }
+  return out;
+}
