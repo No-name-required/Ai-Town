@@ -20,6 +20,9 @@ import { SURAH_NAMES, SURAH_COUNTS } from './channel.js';
 export const PLATFORMS = ['instagram', 'tiktok', 'pinterest'];
 export const PLATFORM_LABEL = { instagram: 'Instagram', tiktok: 'TikTok', pinterest: 'Pinterest' };
 export const SCHEDULED_CAP = 10; // Buffer Free: scheduled posts per channel
+export const QUEUE_RECHECK_MS = 24 * 60 * 60 * 1000; // all 10 slots full → look for a free slot again after 24 h
+export const QUEUE_FAIL_RETRY_MS = 60 * 60 * 1000; // a failed queue check is tried again in 1 h
+export const SLOT_STATUSES = ['scheduled', 'queued']; // post statuses that hold one of Buffer's queue slots
 export const CLIP = {
   minSec: 30, maxSec: 60,
   width: 1080, height: 1920,
@@ -69,9 +72,11 @@ export function emptyHustleState() {
     items: [],
     seenVideoIds: [],
     history: [],
+    bufferQueue: emptyBufferQueue(),
     updatedAt: null,
   };
 }
+function emptyBufferQueue() { return { checkedAt: null, failedAt: null, perChannel: {}, cap: SCHEDULED_CAP, error: null }; }
 
 function nowIso(now) { return (now instanceof Date ? now : new Date(now || Date.now())).toISOString(); }
 function uid(prefix) { return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`; }
@@ -477,8 +482,90 @@ export function decideApproval(state, itemId, decision, note = '', by = 'user', 
 }
 
 // ── Poster ───────────────────────────────────────────────────────────────────
+// Posts from our own records that still hold one of Buffer's queue slots.
+// ('sent' posts are published, so they no longer take a slot.)
 export function scheduledCount(state, channelId) {
-  return (state.items || []).reduce((n, it) => n + (it.posts || []).filter(p => p.channelId === channelId && ['scheduled', 'queued', 'sent'].includes(p.status)).length, 0);
+  return (state.items || []).reduce((n, it) => n + (it.posts || []).filter(p => p.channelId === channelId && SLOT_STATUSES.includes(p.status)).length, 0);
+}
+function queueCap(state) {
+  const c = Number(state.bufferQueue?.cap);
+  return Number.isFinite(c) && c > 0 ? Math.floor(c) : SCHEDULED_CAP;
+}
+// Slots taken on a channel, as best we know: the last live Buffer count wins
+// (it is the source of truth), otherwise we count our own records.
+export function channelScheduled(state, channelId) {
+  const q = state.bufferQueue;
+  if (q && q.checkedAt) {
+    const live = q.perChannel?.[channelId];
+    return Number.isFinite(live) ? live : 0;
+  }
+  return scheduledCount(state, channelId);
+}
+function atMs(value) { const t = Date.parse(value || ''); return Number.isNaN(t) ? 0 : t; }
+function nowMs(now) { return (now instanceof Date ? now : new Date(now || Date.now())).getTime(); }
+// When Buffer's slots are full the Poster asks Buffer for the live count at most
+// once every 24 h (or again an hour after a failed check).
+export function queueRecheckDue(state, now = new Date()) {
+  const q = state.bufferQueue || {};
+  const t = nowMs(now);
+  const checked = atMs(q.checkedAt);
+  if (checked && t - checked < QUEUE_RECHECK_MS) return false;
+  const failedAt = atMs(q.failedAt);
+  if (failedAt && t - failedAt < QUEUE_FAIL_RETRY_MS) return false;
+  return true;
+}
+export function queueNextCheckAt(state) {
+  const q = state.bufferQueue || {};
+  const checked = atMs(q.checkedAt), failedAt = atMs(q.failedAt);
+  const next = Math.max(checked ? checked + QUEUE_RECHECK_MS : 0, failedAt ? failedAt + QUEUE_FAIL_RETRY_MS : 0);
+  return next > 0 ? new Date(next).toISOString() : null;
+}
+function queueLabel(state, channelId) {
+  for (const p of PLATFORMS) if (state.channels?.[p] === channelId) return PLATFORM_LABEL[p];
+  return 'a channel';
+}
+// Store a live queue check from Buffer: perChannel = scheduled posts per channel.
+export function recordQueueCheck(state, result, now = new Date()) {
+  const at = nowIso(now);
+  const cap = Number(result?.cap) > 0 ? Math.floor(Number(result.cap)) : SCHEDULED_CAP;
+  const perChannel = {};
+  const src = result?.perChannel && typeof result.perChannel === 'object' ? result.perChannel : {};
+  for (const [k, v] of Object.entries(src).slice(0, 40)) {
+    const id = String(k).slice(0, 128), n = Number(v);
+    if (id && Number.isFinite(n)) perChannel[id] = Math.max(0, Math.min(999, Math.floor(n)));
+  }
+  const next = { ...state, bufferQueue: { checkedAt: at, failedAt: null, perChannel, cap, error: null } };
+  const chosen = [...new Set(PLATFORMS.map(p => next.channels?.[p]).filter(Boolean))];
+  const free = chosen.filter(id => (perChannel[id] || 0) < cap);
+  const full = chosen.filter(id => (perChannel[id] || 0) >= cap);
+  const describe = (ids) => ids.map(id => `${queueLabel(next, id)} ${perChannel[id] || 0}/${cap}`).join(', ');
+  const note = free.length
+    ? `Buffer queue: free slot on ${describe(free)}${full.length ? ` — still full: ${describe(full)}` : ''}.`
+    : full.length ? `Buffer queue still full (${describe(full)}) — next check tomorrow.` : 'Buffer queue checked.';
+  const logged = log(next, 'poster', `Queue check: ${note}`, now);
+  return { ok: true, state: logged, free, full, note };
+}
+// A queue check that could not reach Buffer: keep the old numbers, retry in 1 h.
+export function failQueueCheck(state, error, now = new Date()) {
+  const at = nowIso(now);
+  const msg = String(error || 'The Buffer queue check failed.').slice(0, 200);
+  const q = state.bufferQueue || emptyBufferQueue();
+  const next = { ...state, bufferQueue: { ...q, failedAt: at, error: msg } };
+  return { ok: false, state: log(next, 'poster', `Queue check failed: ${msg}`, now), error: msg };
+}
+// Buffer itself said the channel is at its cap (HTTP 409): remember it as full.
+export function recordChannelLimit(state, channelId, now = new Date()) {
+  const at = nowIso(now), cap = queueCap(state);
+  const q = state.bufferQueue || emptyBufferQueue();
+  const next = { ...state, bufferQueue: { ...q, checkedAt: q.checkedAt || at, failedAt: null, error: null, perChannel: { ...(q.perChannel || {}), [channelId]: cap } } };
+  return { ok: true, state: log(next, 'poster', `Buffer is full on ${queueLabel(next, channelId)} (${cap}/${cap} scheduled).`, now) };
+}
+// A new post took a slot — keep the live count in step until the next check.
+function bumpQueue(state, channelId) {
+  const q = state.bufferQueue;
+  if (!q || !q.checkedAt) return state;
+  const cur = Number.isFinite(q.perChannel?.[channelId]) ? q.perChannel[channelId] : 0;
+  return { ...state, bufferQueue: { ...q, perChannel: { ...(q.perChannel || {}), [channelId]: cur + 1 } } };
 }
 // What the Poster may post right now, per platform. The Manager calls this.
 export function postingPlan(state, itemId) {
@@ -491,7 +578,7 @@ export function postingPlan(state, itemId) {
     const existing = (item.posts || []).find(p => p.platform === platform);
     if (existing && ['scheduled', 'queued', 'draft', 'sent'].includes(existing.status)) continue;
     if (!channelId) { blocked.push({ platform, error: `No ${platform} channel chosen.` }); continue; }
-    if (scheduledCount(state, channelId) >= SCHEDULED_CAP) { blocked.push({ platform, error: `${platform} already has ${SCHEDULED_CAP} scheduled posts (Buffer Free limit).` }); continue; }
+    if (channelScheduled(state, channelId) >= queueCap(state)) { blocked.push({ platform, queueFull: true, error: `${platform} already has ${queueCap(state)} scheduled posts (Buffer Free limit).` }); continue; }
     pending.push({ platform, channelId });
   }
   return { ok: pending.length > 0, pending, blocked, state };
@@ -499,7 +586,7 @@ export function postingPlan(state, itemId) {
 export function beginPosting(state, itemId, now = new Date()) {
   const item = findItem(state, itemId);
   if (!item) return { ok: false, error: 'Unknown item.', state };
-  if (item.stage !== 'approved') return { ok: false, error: `The Poster can only start an approved item (this is ${item.stage}).`, state };
+  if (item.stage !== 'approved' && item.stage !== 'posting') return { ok: false, error: `The Poster can only start an approved item (this is ${item.stage}).`, state };
   const plan = postingPlan(state, itemId);
   if (!plan.pending.length) return { ok: false, error: plan.blocked.map(b => b.error).join(' ') || 'Nothing left to post.', state };
   const next = setItem(state, item, { stage: 'posting', error: null, attempts: { ...item.attempts, post: (item.attempts.post || 0) + 1 } }, 'poster', `Poster scheduling on ${plan.pending.map(p => p.platform).join(', ')}.`, now);
@@ -519,7 +606,7 @@ export function recordPost(state, itemId, post, now = new Date()) {
   if (status !== 'failed') {
     const dup = (item.posts || []).find(p => p.platform === post.platform && ['scheduled', 'queued', 'draft', 'sent'].includes(p.status));
     if (dup) return { ok: false, error: 'This clip already has a post on that platform.', state };
-    if (scheduledCount(state, channelId) >= SCHEDULED_CAP) return { ok: false, error: `${post.platform} already has ${SCHEDULED_CAP} scheduled posts (Buffer Free limit).`, state };
+    if (channelScheduled(state, channelId) >= queueCap(state)) return { ok: false, error: `${post.platform} already has ${queueCap(state)} scheduled posts (Buffer Free limit).`, state };
   }
   if (status !== 'failed' && !String(post?.postId || '').trim()) return { ok: false, error: 'A Buffer post id is required for a successful post.', state };
   const rec = { platform: post.platform, channelId, postId: post.postId ? String(post.postId).slice(0, 128) : null, status, dueAt: post.dueAt || null, error: post.error ? String(post.error).slice(0, 200) : null, at: nowIso(now) };
@@ -531,7 +618,8 @@ export function recordPost(state, itemId, post, now = new Date()) {
   if (done) stage = 'posted';
   else if (settled && !anyOk) { stage = 'failed'; error = 'Buffer refused every channel — see posts.'; }
   else if (settled) { stage = 'failed'; error = 'Some channels failed — retry the failed ones.'; }
-  const next = setItem(state, item, { posts, stage, error }, 'poster', status === 'failed' ? `${post.platform} failed: ${rec.error || 'unknown error'}` : `${post.platform} ${status}${rec.postId ? ` (${rec.postId})` : ''}.`, now);
+  const recorded = setItem(state, item, { posts, stage, error }, 'poster', status === 'failed' ? `${post.platform} failed: ${rec.error || 'unknown error'}` : `${post.platform} ${status}${rec.postId ? ` (${rec.postId})` : ''}.`, now);
+  const next = status === 'failed' ? recorded : bumpQueue(recorded, channelId);
   return { ok: true, post: rec, stage, state: log(next, 'poster', `${item.taskId}: ${post.platform} ${status}`, now) };
 }
 // Clear failed post records so the Poster can retry those platforms only.
@@ -549,21 +637,33 @@ export function retryFailedPosts(state, itemId, now = new Date()) {
 // ── Manager ──────────────────────────────────────────────────────────────────
 // Decide the single next step. The caller only acts on what this returns, so
 // the order of work is always the Manager's.
-export function nextAction(state) {
+export function nextAction(state, now = new Date()) {
   const items = state.items || [];
   const byStage = (s) => items.filter(x => x.stage === s);
+  const cap = queueCap(state);
+  let queueBlocked = null; // an approved clip whose channels are all at Buffer's 10-slot cap
+  const queueWait = (it) => {
+    if (queueRecheckDue(state, now)) {
+      return { type: 'check_queue', itemId: it.id, queueFull: true, detail: `Buffer queue is full (${cap} scheduled posts) — checking for a free slot.` };
+    }
+    const nextAt = queueNextCheckAt(state);
+    return { type: 'wait', itemId: it.id, queueFull: true, nextCheckAt: nextAt,
+      detail: `Buffer queue is full (${cap} scheduled posts per channel). Next check for a free slot: ${String(nextAt || '').slice(0, 16).replace('T', ' ')} UTC.` };
+  };
   for (const it of byStage('posting')) {
     const plan = postingPlan(state, it.id);
     const failed = (it.posts || []).some(p => p.status === 'failed');
     if (failed && !plan.pending.length) return { type: 'retry_posts', itemId: it.id, detail: 'Every channel failed — retry or check Buffer.' };
     if (plan.pending.length) return { type: 'post', itemId: it.id, platforms: plan.pending, blocked: plan.blocked, detail: `Schedule on ${plan.pending.map(p => p.platform).join(', ')}.` };
+    if (plan.blocked.length && plan.blocked.every(b => b.queueFull)) { if (!queueBlocked) queueBlocked = it; continue; }
     return { type: 'wait', itemId: it.id, detail: 'Waiting for Buffer results.' };
   }
   const approved = byStage('approved')[0];
   if (approved) {
     const plan = postingPlan(state, approved.id);
     if (plan.pending.length) return { type: 'post', itemId: approved.id, platforms: plan.pending, blocked: plan.blocked, detail: `Poster ready: ${plan.pending.map(p => p.platform).join(', ')}.` };
-    return { type: 'blocked', itemId: approved.id, detail: plan.blocked.map(b => b.error).join(' ') || 'Nothing to post.' };
+    if (plan.blocked.length && plan.blocked.every(b => b.queueFull)) { if (!queueBlocked) queueBlocked = approved; }
+    else return { type: 'blocked', itemId: approved.id, detail: plan.blocked.map(b => b.error).join(' ') || 'Nothing to post.' };
   }
   for (const it of byStage('failed')) {
     if (it.approval?.status === 'approved' && (it.posts || []).some(p => p.status === 'failed') && (it.attempts?.post || 0) < MAX_ATTEMPTS) {
@@ -590,6 +690,7 @@ export function nextAction(state) {
   if (researching) return { type: 'wait', itemId: researching.id, detail: 'Researcher is searching YouTube.' };
   const queued = byStage('queued')[0];
   if (queued) return { type: 'research', itemId: queued.id, detail: 'Search YouTube for a Creative-Commons recitation.' };
+  if (queueBlocked) return queueWait(queueBlocked);
   return { type: 'idle', itemId: null, detail: 'Queue is empty — add the next task.' };
 }
 
@@ -624,6 +725,21 @@ function normChannels(raw) {
   if (raw && typeof raw === 'object') for (const p of PLATFORMS) if (typeof raw[p] === 'string' && raw[p].trim() && raw[p].length <= 128) c[p] = raw[p].trim();
   return c;
 }
+function normBufferQueue(raw) {
+  const q = emptyBufferQueue();
+  if (!raw || typeof raw !== 'object') return q;
+  if (typeof raw.checkedAt === 'string' && !Number.isNaN(Date.parse(raw.checkedAt))) q.checkedAt = raw.checkedAt;
+  if (typeof raw.failedAt === 'string' && !Number.isNaN(Date.parse(raw.failedAt))) q.failedAt = raw.failedAt;
+  if (Number(raw.cap) > 0) q.cap = Math.min(100, Math.floor(Number(raw.cap)));
+  if (raw.perChannel && typeof raw.perChannel === 'object') {
+    for (const [k, v] of Object.entries(raw.perChannel).slice(0, 40)) {
+      const id = str(k, 128), n = Number(v);
+      if (id && Number.isFinite(n)) q.perChannel[id] = Math.max(0, Math.min(999, Math.floor(n)));
+    }
+  }
+  if (typeof raw.error === 'string' && raw.error) q.error = str(raw.error, 200);
+  return q;
+}
 export function normHustleState(raw) {
   const base = emptyHustleState();
   if (!raw || typeof raw !== 'object') return base;
@@ -655,6 +771,7 @@ export function normHustleState(raw) {
     channels: normChannels(raw.channels),
     items,
     seenVideoIds: (Array.isArray(raw.seenVideoIds) ? raw.seenVideoIds : []).filter(v => VIDEO_ID_RE.test(String(v))).slice(-200),
+    bufferQueue: normBufferQueue(raw.bufferQueue),
     history: (Array.isArray(raw.history) ? raw.history : []).filter(h => h && h.text).slice(0, MAX_HISTORY).map(h => ({ id: str(h.id, 64), at: str(h.at, 40), kind: str(h.kind, 24), text: str(h.text, 400) })),
     updatedAt: raw.updatedAt || null,
   };
