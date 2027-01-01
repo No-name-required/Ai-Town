@@ -19,15 +19,17 @@
 //
 // Routes used: GET /v1/manifest (cached 5 min) and POST /v1/run.
 
-export const HOST_TOOL_ID_RE = /^(?:py|ffmpeg)\.[a-z0-9][a-z0-9._-]{0,40}$/;
-export const HOST_RUNTIMES = ['runner-python', 'runner-ffmpeg'];
+export const HOST_TOOL_ID_RE = /^(?:py|ffmpeg|clip)\.[a-z0-9][a-z0-9._-]{0,40}$/;
+export const HOST_RUNTIMES = ['runner-python', 'runner-ffmpeg', 'runner-clip'];
 export const MIN_HOST_SECRET_LENGTH = 32;
 export const HOST_CACHE_TTL_MS = 5 * 60 * 1000;
 export const HOST_TIMEOUT_MS = 25000;
+export const HOST_MAX_TIMEOUT_MS = 180000; // the clip.youtube job downloads and encodes for longer
 export const HOST_MANIFEST_TIMEOUT_MS = 6000;
-// Phase 4 Stage 2: the 9:16 render preset can return up to 1.2 MB of video as
-// base64 (~1.6 M chars), so the reply cap covers that plus the JSON envelope.
-export const MAX_HOST_RESPONSE_CHARS = 2200 * 1024;
+// Phase 4 Stage 2: the 9:16 render preset returns up to 1.2 MB of video as
+// base64 (~1.6 M chars). The Side Hustle clip job returns up to 12 MB of video
+// (~16 M chars), so the cap covers that plus the JSON envelope.
+export const MAX_HOST_RESPONSE_CHARS = 18 * 1024 * 1024;
 export const MAX_HOST_BODY_CHARS = 24 * 1024;
 const MAX_HOST_TOOLS = 12;
 const MAX_SCHEMA_PROPS = 20;
@@ -140,7 +142,7 @@ export function readRunnerHostConfig(env) {
 const hostCache = new Map(); // base URL -> { at, tools, version }
 export function resetRunnerHostCache() { hostCache.clear(); }
 
-const clampMs = (v, fallback) => { const n = Number(v); return Number.isFinite(n) ? Math.max(50, Math.min(60000, n)) : fallback; };
+const clampMs = (v, fallback) => { const n = Number(v); return Number.isFinite(n) ? Math.max(50, Math.min(HOST_MAX_TIMEOUT_MS, n)) : fallback; };
 
 // Host messages are shown to users: strip control characters, hide any links
 // the host might have echoed and clip to a sane length.
@@ -218,7 +220,7 @@ export function sanitizeHostTool(d) {
   if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
   const id = typeof d.id === 'string' ? d.id.trim() : '';
   if (!HOST_TOOL_ID_RE.test(id)) return null;
-  const family = id.startsWith('py.') ? 'runner-python' : 'runner-ffmpeg';
+  const family = id.startsWith('py.') ? 'runner-python' : id.startsWith('clip.') ? 'runner-clip' : 'runner-ffmpeg';
   const runtime = HOST_RUNTIMES.includes(d.runtime) ? d.runtime : null;
   if (!runtime || runtime !== family) return null; // a host manifest cannot claim the wrong runtime family
   return {
@@ -228,7 +230,7 @@ export function sanitizeHostTool(d) {
     category: String(d.category || 'Runner').slice(0, 30),
     runtime,
     approval: 'ask', // Python/FFmpeg jobs always ask the owner by default; the owner can change it in the Tool Library
-    timeoutMs: Number.isFinite(d.timeoutMs) ? Math.max(1000, Math.min(60000, d.timeoutMs)) : HOST_TIMEOUT_MS,
+    timeoutMs: Number.isFinite(d.timeoutMs) ? Math.max(1000, Math.min(HOST_MAX_TIMEOUT_MS, d.timeoutMs)) : HOST_TIMEOUT_MS,
     description: String(d.description || '').slice(0, 400),
     inputSchema: sanitizeHostSchema(d.inputSchema),
   };
@@ -341,6 +343,6 @@ export async function callHostTool(env, toolId, args, fetchImpl = fetch, opts = 
   try { json = JSON.parse(text); } catch {}
   if (!res.ok || !json || json.ok !== true) throw mapHostError(res.status, json, id);
   if (json.toolId !== undefined && json.toolId !== id) throw new RunnerHostError('runner_host_unreachable', 'The runner host replied for a different tool.', 502);
-  const runtime = HOST_RUNTIMES.includes(json.runtime) ? json.runtime : (id.startsWith('py.') ? 'runner-python' : 'runner-ffmpeg');
+  const runtime = HOST_RUNTIMES.includes(json.runtime) ? json.runtime : (id.startsWith('py.') ? 'runner-python' : id.startsWith('clip.') ? 'runner-clip' : 'runner-ffmpeg');
   return { runtime, result: json.result ?? null, ms: Date.now() - started };
 }
