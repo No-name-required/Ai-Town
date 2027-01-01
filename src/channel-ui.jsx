@@ -4,6 +4,7 @@ import {
   SURAH_NAMES, surahName, surahAyahs, referenceOf, newProject, confirmPassage, setDraft, setProduction, attachAsset,
   setQcManual, recordQc, requestApproval, decideApproval, setSourcePermission, addSource, canSchedule, recordPost,
   setBufferChannels, scheduledCount, runAutoQc, checkWriting, validateSource, validatePassage,
+  RENDER_PRESET, probeFacts, planRender, checkRenderProbe, assetFromRender,
 } from './channel.js';
 
 async function api(path, init = {}) {
@@ -112,13 +113,65 @@ function DiscoveryTab({ channel, onChange, onOpen }) {
 }
 
 // ── project detail ───────────────────────────────────────────────────────────
-function ProjectView({ channel, project, onChange, onBack }) {
+function ProjectView({ channel, project, onChange, onBack, runnerTools = [], runnerInfo = null }) {
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const [assetForm, setAssetForm] = useState({ mimeType: 'video/mp4', width: 1080, height: 1920, durationSec: 30, bytes: 0, base64: '', sourceRef: project.source.url });
   const [pub, setPub] = useState({ channelId: '', mode: 'draft', dueAt: '', platform: 'instagram', text: '', thumbOffset: 0 });
   const [permNote, setPermNote] = useState(project.source.permissionNote || '');
   const p = project;
+  // Production House (Stage 2): media ids come from the runner host's own
+  // allowlist (via the tool catalog), never typed as URLs. The presets are fixed.
+  const probeTool = runnerTools.find(t => t.id === 'ffmpeg.probe');
+  const transTool = runnerTools.find(t => t.id === 'ffmpeg.transcode');
+  const mediaIds = probeTool?.inputSchema?.properties?.media?.enum || [];
+  const verticalOk = !!transTool && (transTool.inputSchema?.properties?.preset?.enum || []).includes(RENDER_PRESET.id);
+  const [mediaId, setMediaId] = useState(p.production.mediaId || '');
+  const [startSec, setStartSec] = useState(Number.isInteger(p.production.startSec) ? p.production.startSec : 0);
+  const [probe, setProbe] = useState(null);
+  const [rendering, setRendering] = useState(false);
+  const [renderMsg, setRenderMsg] = useState('');
+  const facts = probe ? probeFacts(probe) : null;
+
+  async function probeSource() {
+    setRenderMsg('');
+    if (!mediaIds.includes(mediaId)) { setRenderMsg('Pick an allowlisted media source first.'); return null; }
+    const r = await api('api/tools/run', { method: 'POST', body: JSON.stringify({ toolId: 'ffmpeg.probe', args: { media: mediaId } }) });
+    if (!r.ok) { setProbe(null); setRenderMsg(`Probe failed: ${r.json?.error || r.status} — ${r.json?.message || ''}`); return null; }
+    const f = probeFacts(r.json.result);
+    setProbe(r.json.result);
+    setRenderMsg(f.ok
+      ? `Source “${mediaId}”: ${f.durationSec ?? '?'}s, ${f.width ?? '?'}×${f.height ?? '?'}${f.videoCodec ? ` ${f.videoCodec}` : ''}, ${f.hasAudio ? 'audio present' : 'NO audio stream'}.`
+      : (f.errors || []).join(' '));
+    return r.json.result;
+  }
+
+  async function renderClip() {
+    setRenderMsg('');
+    const plan = planRender(p, mediaId, startSec);
+    if (!plan.ok) { setRenderMsg(plan.errors.join(' ')); return; }
+    if (!verticalOk) { setRenderMsg(`The runner host does not offer the ${RENDER_PRESET.id} preset yet — redeploy the runner with the latest code.`); return; }
+    if (!window.confirm(`Render a real 9:16 clip (${RENDER_PRESET.width}×${RENDER_PRESET.height}, up to ${RENDER_PRESET.maxSeconds}s) from “${plan.mediaId}” starting at ${plan.startSec}s on the FFmpeg runner?`)) return;
+    setRendering(true);
+    try {
+      if (!Number.isInteger(startSec)) { setStartSec(plan.startSec); }
+      onChange(setProduction(channel, p.id, { mediaId: plan.mediaId, startSec: plan.startSec, status: 'rendering' }));
+      let pr = probe && probe.media === plan.mediaId ? probe : await probeSource();
+      if (!pr) { onChange(setProduction(channel, p.id, { status: 'failed' })); return; }
+      const f = probeFacts(pr);
+      const chk = checkRenderProbe(f, plan.startSec);
+      if (!chk.ok) { onChange(setProduction(channel, p.id, { status: 'failed' })); setRenderMsg(chk.errors.join(' ')); return; }
+      const r = await api('api/tools/run', { method: 'POST', body: JSON.stringify({ toolId: 'ffmpeg.transcode', args: { media: plan.mediaId, preset: RENDER_PRESET.id, startSec: plan.startSec } }) });
+      if (!r.ok) { onChange(setProduction(channel, p.id, { status: 'failed' })); setRenderMsg(`Render failed: ${r.json?.error || r.status} — ${r.json?.message || ''}`); return; }
+      const made = assetFromRender({ project: p, mediaId: plan.mediaId, startSec: plan.startSec, facts: f, result: r.json.result });
+      if (!made.ok) { onChange(setProduction(channel, p.id, { status: 'failed' })); setRenderMsg(made.errors.join(' ')); return; }
+      const res = attachAsset(channel, p.id, made.asset);
+      if (res.ok === false) { onChange(setProduction(channel, p.id, { status: 'failed' })); setRenderMsg((res.errors || []).join(' ')); return; }
+      onChange(res.state);
+      setRenderMsg(`✅ Rendered a real 9:16 clip: ${made.asset.width}×${made.asset.height} MP4, ~${made.asset.durationSec}s, ${made.asset.bytes} B (${r.json.ms} ms on the runner) and attached it.`);
+    } catch (e) { setRenderMsg(String(e?.message || e)); }
+    finally { setRendering(false); }
+  }
   const ref = referenceOf(p.passage);
   const auto = runAutoQc(p);
   const writing = checkWriting(p);
@@ -199,7 +252,37 @@ function ProjectView({ channel, project, onChange, onBack }) {
           </select></Field>
           <Field label="Plan / notes"><input disabled={!editable} value={p.production.plan} onChange={e => onChange(setProduction(channel, p.id, { plan: e.target.value }))} placeholder="e.g. trim 0:12–0:42, 1080×1920, loudnorm" /></Field>
         </div>
-        <div style={S.muted}>{p.production.asset ? `Asset: ${p.production.asset.mimeType} ${p.production.asset.width}×${p.production.asset.height}, ${p.production.asset.durationSec}s, ${p.production.asset.bytes} B${p.production.asset.base64 ? ' (base64 attached for Buffer upload)' : ''}` : 'No exported asset attached yet.'}</div>
+        <div style={S.muted}>{p.production.asset ? `Asset: ${p.production.asset.mimeType} ${p.production.asset.width}×${p.production.asset.height}, ${p.production.asset.durationSec}s, ${p.production.asset.bytes} B${p.production.asset.base64 ? ' (base64 attached for Buffer upload)' : ''}${p.production.asset.preset ? ` · ${p.production.asset.preset}${p.production.asset.mediaId ? ` · media ${p.production.asset.mediaId}` : ''}${p.production.asset.startSec ? ` · from ${p.production.asset.startSec}s` : ''}` : ''}` : 'No exported asset attached yet.'}</div>
+
+        {editable && (
+          <div style={{ ...S.section, marginTop: 8 }}>
+            <b>Render a real 9:16 clip (FFmpeg runner)</b>
+            <div style={S.muted}>The clip is made on the runner host from a media source on its allowlist with the fixed <code>{RENDER_PRESET.id}</code> preset ({RENDER_PRESET.width}×{RENDER_PRESET.height}, up to {RENDER_PRESET.maxSeconds}s, source letterboxed — never cropped or altered). No URL, filter or codec is ever sent from here.</div>
+            {runnerInfo && runnerInfo.runnerHostConfigured === false && (
+              <p className="muted small">⚠️ The runner host is not connected: set <code>RUNNER_HOST_URL</code> and <code>RUNNER_HOST_SECRET</code> on the Worker.</p>
+            )}
+            {runnerInfo && runnerInfo.runnerHostConfigured === true && runnerInfo.runnerHostOnline === false && (
+              <p className="muted small">⚠️ The runner host is configured but not answering right now (the Render free instance may be waking up — try again in a minute).</p>
+            )}
+            {mediaIds.length === 0
+              ? <p className="muted small">No media sources are allowlisted on the runner host yet. Add <code>RUNNER_MEDIA_ALLOW</code> on the Render service as <code>id=https://…/recitation.mp4</code> (one or more, comma separated), redeploy or restart it, then reload this page.</p>
+              : (
+                <div style={S.row}>
+                  <Field label="Media source (allowlisted id)"><select value={mediaId} onChange={e => { setMediaId(e.target.value); setProbe(null); onChange(setProduction(channel, p.id, { mediaId: e.target.value })); }}>
+                    <option value="">— pick —</option>
+                    {mediaIds.map(id => <option key={id} value={id}>{id}</option>)}
+                  </select></Field>
+                  <Field label={`Start at (seconds, 0–${3600})`}><input type="number" min="0" max="3600" step="1" value={startSec} onChange={e => setStartSec(e.target.value === '' ? '' : Number(e.target.value))} style={{ width: 90 }} /></Field>
+                  <button type="button" className="btn small" disabled={!mediaId} onClick={probeSource}>Probe source</button>
+                  <button type="button" className="btn small" disabled={rendering || !mediaId || !verticalOk} onClick={renderClip}>{rendering ? 'Rendering…' : 'Render 9:16 clip'}</button>
+                </div>
+              )}
+            {probe && facts?.ok && (
+              <div style={S.muted}>Probe “{probe.media}”: {facts.durationSec ?? '?'}s · {facts.width ?? '?'}×{facts.height ?? '?'}{facts.frameRate ? ` @ ${facts.frameRate}` : ''} · {facts.hasAudio ? 'audio ✓' : 'audio ✗'} · {facts.sizeBytes ? `${Math.round(facts.sizeBytes / 1024)} KB` : ''}</div>
+            )}
+            {renderMsg && <p className="muted small">ℹ️ {renderMsg}</p>}
+          </div>
+        )}
         {editable && (
           <details style={{ marginTop: 8 }}><summary className="muted small">Attach exported asset record</summary>
             <div style={S.row}>
@@ -284,7 +367,7 @@ function ProjectView({ channel, project, onChange, onBack }) {
 }
 
 // ── modal ────────────────────────────────────────────────────────────────────
-export function ChannelStudioModal({ channel, onClose, onChange }) {
+export function ChannelStudioModal({ channel, onClose, onChange, runnerTools = [], runnerInfo = null }) {
   const [tab, setTab] = useState('projects');
   const [selId, setSelId] = useState(null);
   const state = channel;
@@ -321,7 +404,7 @@ export function ChannelStudioModal({ channel, onClose, onChange }) {
           </div>
         )}
         {tab === 'projects' && (sel
-          ? <ProjectView channel={state} project={sel} onChange={onChange} onBack={() => setSelId(null)} />
+          ? <ProjectView channel={state} project={sel} onChange={onChange} onBack={() => setSelId(null)} runnerTools={runnerTools} runnerInfo={runnerInfo} />
           : (
             <div>
               {!projects.length && <p className="muted small">No projects yet. Start in 🔎 Discovery House: record a recitation source (link, reciter, surah and ayahs), then open it as a project.</p>}
