@@ -165,7 +165,7 @@ export function recordCandidate(state, itemId, candidate, now = new Date()) {
     channelTitle: String(candidate.channelTitle).trim().slice(0, 120), channelId: String(candidate.channelId || '').slice(0, 64),
     durationSec: Math.round(Number(candidate.durationSec) * 10) / 10,
     license: 'creativeCommon', attribution: String(candidate.attribution).trim().slice(0, 200),
-    publishedAt: candidate.publishedAt || null,
+    publishedAt: candidate.publishedAt || null, description: String(candidate.description || '').slice(0, 600),
   };
   const next = setItem(state, item, { stage: 'candidate_ready', candidate: rec, error: null }, 'researcher', `Proposed “${rec.title}” by ${rec.channelTitle} (${rec.durationSec}s, Creative Commons).`, now);
   const withSeen = { ...next, seenVideoIds: [...new Set([...(next.seenVideoIds || []), rec.videoId])].slice(-200) };
@@ -247,6 +247,137 @@ export function parseReference(reference) {
   if (!(from >= 1 && to >= 1 && from <= max && to <= max) || to < from) return { ok: false, error: `Ayah range must be within ${SURAH_NAMES[surah - 1]} (1–${max}) and end after it starts.` };
   return { ok: true, surah, ayahFrom: from, ayahTo: to, text: `${SURAH_NAMES[surah - 1]} ${surah}:${from}${to !== from ? `–${to}` : ''}` };
 }
+// ── Caption drafting from the candidate's own title/description ─────────────
+// Deterministic, no model: the surah/ayah reference is read only from the
+// video's title or description. If the text does not state a clear reference,
+// nothing is invented — the Manager reports that instead.
+const SURAH_PREFIXES = ['al', 'ar', 'an', 'as', 'at', 'ad', 'az', 'ash', 'adh', 'ath', 'aal', 'ass', 'arr', 'ann', 'att', 'add', 'azz'];
+const SURAH_ANY_PREFIX = `(?:${SURAH_PREFIXES.join('|')})`;
+// Spelling variants that are not produced by stripping the Arabic article.
+const SURAH_ALIASES = { yaseen: 36, yasin: 36, taaha: 20, taha: 20, fatiha: 1, kausar: 108, kauser: 108, mudassir: 74, inshirah: 94, lahab: 111, quraish: 106 };
+function normForMatch(text) {
+  return String(text || '').toLowerCase()
+    .replace(/[’'`]/g, '')
+    .replace(/[–—]/g, '-')
+    .replace(/[^a-z0-9:\-]+/g, ' ')
+    .trim();
+}
+const SURAH_MATCHERS = (() => {
+  const alts = SURAH_NAMES.map((name) => {
+    const words = name.toLowerCase().replace(/['’`]/g, '').split(/[^a-z]+/).filter(Boolean);
+    const hasPrefix = words.length > 1 && SURAH_PREFIXES.includes(words[0]);
+    const body = (hasPrefix ? words.slice(1) : words).join('[ -]?');
+    const out = [];
+    if (hasPrefix) out.push(`${SURAH_ANY_PREFIX}[ -]?${body}`);
+    out.push(body);
+    return out;
+  });
+  for (const [alias, n] of Object.entries(SURAH_ALIASES)) alts[n - 1].push(alias);
+  return alts.map((a, i) => ({ surah: i + 1, re: new RegExp(`\\b(?:${a.join('|')})\\b`, 'g') }));
+})();
+function surahKeywordBefore(norm, pos, window = 18) {
+  const before = norm.slice(Math.max(0, pos - window), pos).replace(/[\s:.,|\-]+$/, '');
+  return /(?:^|\s)(?:surah|surat|sura|chapter)$/.test(before);
+}
+function refText(surah, from, to) {
+  return `${SURAH_NAMES[surah - 1]} ${surah}:${from}${to !== from ? `–${to}` : ''}`;
+}
+// Read a surah/ayah reference from free text (a video title + description).
+// Returns { ok:true, surah, ayahFrom, ayahTo, text } or { ok:false, error }.
+export function findSurahReference(text) {
+  const norm = normForMatch(text);
+  if (!norm) return { ok: false, error: 'The video has no title or description to read a reference from.' };
+  const names = [];
+  for (const m of SURAH_MATCHERS) {
+    m.re.lastIndex = 0;
+    let r;
+    while ((r = m.re.exec(norm))) {
+      names.push({ surah: m.surah, start: r.index, end: r.index + r[0].length });
+      if (!r[0].length) break;
+    }
+  }
+  names.sort((a, b) => a.start - b.start || b.end - a.end);
+  const valid = (surah, from, to) => {
+    if (!(surah >= 1 && surah <= 114)) return false;
+    const max = SURAH_COUNTS[surah - 1];
+    return from >= 1 && to >= 1 && from <= max && to <= max && to >= from;
+  };
+  // 1. Explicit “surah:ayah” mentions (with a name or the word surah/chapter nearby).
+  const numRe = /(\d{1,3}):(\d{1,3})(?:\s*-\s*(\d{1,3}))?/g;
+  let m, conflict = null;
+  while ((m = numRe.exec(norm))) {
+    const start = m.index;
+    const gap = (n) => norm.slice(n.end, start);
+    const near = names.filter((n) => n.end <= start && start - n.end <= 14 && /^[\s:.,|\-]*(?:verse|verses|ayah|ayat|no|number)?[\s:.,|\-]*$/.test(gap(n)));
+    if (!near.length && !surahKeywordBefore(norm, start)) continue;
+    const surah = Number(m[1]), from = Number(m[2]), to = Number(m[3] ?? m[2]);
+    const bad = near.find((n) => n.surah !== surah);
+    if (bad) { conflict = `The text pairs ${SURAH_NAMES[bad.surah - 1]} with ${surah}:${from} — it is ambiguous, so no reference was guessed.`; continue; }
+    if (!valid(surah, from, to)) { conflict = conflict || `“${surah}:${from}${m[3] ? `-${to}` : ''}” is not a valid surah/ayah range.`; continue; }
+    return { ok: true, surah, ayahFrom: from, ayahTo: to, text: refText(surah, from, to) };
+  }
+  if (conflict) return { ok: false, error: conflict };
+  // 2. A surah name on its own (full surah): needs the article form (e.g. “Ar-Rahman”)
+  //    or the word “surah/chapter” right before it.
+  for (const n of names) {
+    const raw = norm.slice(n.start, n.end);
+    const words = raw.split(/[ -]/).filter(Boolean);
+    const hasArticle = words.length > 1 && SURAH_PREFIXES.includes(words[0]);
+    if (!hasArticle && !surahKeywordBefore(norm, n.start)) continue;
+    const max = SURAH_COUNTS[n.surah - 1];
+    return { ok: true, surah: n.surah, ayahFrom: 1, ayahTo: max, text: refText(n.surah, 1, max) };
+  }
+  return { ok: false, error: conflict || 'No surah/ayah reference was found in the video title or description — write the caption by hand.' };
+}
+// Draft a caption from a candidate. The reference must come from its title or
+// description; the caption carries the exact reference, attribution and the
+// source link, with no Arabic script and no quoted translation.
+export function captionFromCandidate(candidate) {
+  const c = candidate && typeof candidate === 'object' ? candidate : {};
+  const found = findSurahReference(`${c.title || ''}\n${c.description || ''}`);
+  if (!found.ok) return { ok: false, error: found.error };
+  const url = String(c.url || '').trim();
+  const channel = String(c.channelTitle || '').trim();
+  if (!url || !channel) return { ok: false, error: 'The candidate is missing its channel name or source link.' };
+  const tag = SURAH_NAMES[found.surah - 1].replace(/[^A-Za-z0-9]/g, '');
+  const hashtags = `#Quran #QuranRecitation #${tag}`;
+  const text = [
+    `${found.text} — Qur'an recitation.`,
+    '',
+    `Recited by ${channel} (Creative Commons).`,
+    `Source: ${url}`,
+    '',
+    hashtags,
+  ].join('\n');
+  const chk = checkCaption({ text, reference: found.text, translation: '', translationSource: '', hashtags });
+  if (!chk.ok) return { ok: false, error: chk.errors.join(' ') };
+  return { ok: true, caption: { text, reference: chk.reference, translation: '', translationSource: '', hashtags: chk.hashtags.join(' ') } };
+}
+// Default cut plan for the Editor: from the start, 30–60 s (whole seconds) that
+// fit inside the source video.
+export function planCut(candidate) {
+  const total = Math.floor(Number(candidate?.durationSec) || 0);
+  if (!(total >= CLIP.minSec)) return null;
+  return { startSec: 0, durationSec: Math.min(CLIP.maxSec, total) };
+}
+// Record that a clip could not be captioned automatically (needs a human caption).
+export function noteCaptionProblem(state, itemId, error, now = new Date()) {
+  const item = findItem(state, itemId);
+  if (!item) return { ok: false, error: 'Unknown item.', state };
+  const msg = String(error || 'Caption needed').slice(0, 300);
+  const next = setItem(state, item, { error: msg }, 'manager', `Caption needs attention: ${msg.slice(0, 200)}`, now);
+  return { ok: false, error: msg, state: log(next, 'manager', `${item.taskId}: caption needs attention`, now) };
+}
+// Remember the Buffer asset id of the uploaded clip so a retry does not upload again.
+export function recordAsset(state, itemId, assetId, now = new Date()) {
+  const item = findItem(state, itemId);
+  if (!item) return { ok: false, error: 'Unknown item.', state };
+  if (item.approval?.status !== 'approved') return { ok: false, error: 'The clip is not approved.', state };
+  const id = String(assetId || '').trim().slice(0, 128);
+  if (!id) return { ok: false, error: 'An asset id is required.', state };
+  const next = setItem(state, item, { assetId: id, error: null }, 'poster', 'Clip uploaded to Buffer.', now);
+  return { ok: true, assetId: id, state: next };
+}
 export function checkCaption(caption) {
   const errors = [];
   const c = caption && typeof caption === 'object' ? caption : {};
@@ -279,6 +410,21 @@ export function setCaption(state, itemId, caption, now = new Date()) {
   const back = item.stage === 'awaiting_approval' ? 'clip_ready' : item.stage;
   const next = setItem(state, item, { caption: rec, stage: back, error: null }, 'manager', `Caption set (${rec.reference}).`, now);
   return { ok: true, caption: rec, state: next };
+}
+// If the clip bytes are gone (e.g. after a page reload) and nothing has been
+// posted yet, send the item back to the Editor to make the clip again.
+export function reopenForEdit(state, itemId, now = new Date()) {
+  const item = findItem(state, itemId);
+  if (!item) return { ok: false, error: 'Unknown item.', state };
+  const posted = (item.posts || []).some(p => ['scheduled', 'queued', 'draft', 'sent'].includes(p.status));
+  if (posted) return { ok: false, error: 'This clip already has scheduled posts — it cannot be re-edited.', state };
+  if (!['approved', 'failed', 'posting', 'awaiting_approval'].includes(item.stage)) return { ok: false, error: `Only a made clip can be re-edited (this is ${item.stage}).`, state };
+  const next = setItem(state, item, {
+    stage: 'candidate_ready', clip: null, caption: null, assetId: null, posts: [], error: null,
+    approval: { status: 'not_requested', by: null, at: null, note: '' },
+    attempts: { ...item.attempts, edit: 0, post: 0 },
+  }, 'manager', 'Clip sent back to the Editor to be made again.', now);
+  return { ok: true, state: log(next, 'manager', `${item.taskId}: re-edit requested`, now) };
 }
 // Everything that must hold before the user is asked to approve.
 export function clipChecks(item) {
@@ -485,17 +631,18 @@ export function normHustleState(raw) {
     id: str(x.id, 64), taskId: str(x.taskId, 40) || 'SH-?', createdAt: str(x.createdAt, 40), updatedAt: str(x.updatedAt, 40), stage: x.stage,
     candidate: x.candidate && typeof x.candidate === 'object' ? {
       videoId: str(x.candidate.videoId, 16), url: str(x.candidate.url, 200), title: str(x.candidate.title, 160), channelTitle: str(x.candidate.channelTitle, 120),
-      channelId: str(x.candidate.channelId, 64), durationSec: Number(x.candidate.durationSec) || 0, license: str(x.candidate.license, 24), attribution: str(x.candidate.attribution, 200), publishedAt: x.candidate.publishedAt || null,
+      channelId: str(x.candidate.channelId, 64), durationSec: Number(x.candidate.durationSec) || 0, license: str(x.candidate.license, 24), attribution: str(x.candidate.attribution, 200), publishedAt: x.candidate.publishedAt || null, description: str(x.candidate.description, 600),
     } : null,
     edit: x.edit && typeof x.edit === 'object' ? { startSec: Number(x.edit.startSec) || 0, durationSec: Number(x.edit.durationSec) || 0 } : null,
     clip: x.clip && typeof x.clip === 'object' ? {
       mime: str(x.clip.mime, 32), bytes: Number(x.clip.bytes) || 0, width: Number(x.clip.width) || 0, height: Number(x.clip.height) || 0,
       durationSec: Number(x.clip.durationSec) || 0, hasAudio: x.clip.hasAudio === true, sourceVideoId: str(x.clip.sourceVideoId, 16),
-      filename: str(x.clip.filename, 80), base64: typeof x.clip.base64 === 'string' ? x.clip.base64 : '', startSec: Number.isInteger(x.clip.startSec) ? x.clip.startSec : null,
+      filename: str(x.clip.filename, 80), base64: typeof x.clip.base64 === 'string' && x.clip.base64 ? x.clip.base64 : undefined, startSec: Number.isInteger(x.clip.startSec) ? x.clip.startSec : null,
     } : null,
     caption: x.caption && typeof x.caption === 'object' ? { text: str(x.caption.text, CAPTION_MAX + 50), reference: str(x.caption.reference, 80), translation: str(x.caption.translation, 500), translationSource: str(x.caption.translationSource, 120), hashtags: str(x.caption.hashtags, 200) } : null,
     approval: x.approval && typeof x.approval === 'object' ? { status: ['not_requested', 'requested', 'approved', 'rejected'].includes(x.approval.status) ? x.approval.status : 'not_requested', by: x.approval.by ? str(x.approval.by, 60) : null, at: x.approval.at || null, note: str(x.approval.note, 300) } : { status: 'not_requested', by: null, at: null, note: '' },
     channels: normChannels(x.channels),
+    assetId: x.assetId ? str(x.assetId, 128) : null,
     posts: (Array.isArray(x.posts) ? x.posts : []).filter(p => p && PLATFORMS.includes(p.platform)).slice(0, 12).map(p => ({ platform: p.platform, channelId: str(p.channelId, 128), postId: p.postId ? str(p.postId, 128) : null, status: ['scheduled', 'queued', 'draft', 'failed', 'sent'].includes(p.status) ? p.status : 'failed', dueAt: p.dueAt || null, error: p.error ? str(p.error, 200) : null, at: p.at || null })),
     attempts: { research: Math.min(9, Number(x.attempts?.research) || 0), edit: Math.min(9, Number(x.attempts?.edit) || 0), post: Math.min(9, Number(x.attempts?.post) || 0) },
     error: x.error ? str(x.error, 300) : null,
