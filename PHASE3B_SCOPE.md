@@ -1,8 +1,10 @@
 # Phase 3B — Separate authenticated runner host (Python + FFmpeg)
 
-Status: **M0 + M1 + M2 implemented** in [`runner/`](runner/README.md) (see §13) · decisions in §10
-answered · M3/M4 (Worker client, deploy, live verification) pending · nothing in `src/` or `docs/`
-has changed for Phase 3B yet.
+Status: **M0 + M1 + M2 implemented** in [`runner/`](runner/README.md) and **M3 implemented** in the
+Worker (`src/runner-host.js`, `src/runner.js`, `src/worker.js`, `src/tools.js`, `src/tools-ui.jsx`;
+rebuilt `docs/`) — see §13 · decisions in §10 answered · M4 (deploy host, set Worker secrets, live
+verification) pending. With no `RUNNER_HOST_URL` / `RUNNER_HOST_SECRET` set, the live Worker behaves
+exactly as before (Python/FFmpeg tools listed as unavailable, runs answer 503 `runner_host_not_configured`).
 
 ## 1. Goal
 
@@ -241,16 +243,62 @@ a generic message), `runner_timeout` 504, `runner_job_error` 502, `too_large` 41
   files (re-probed: H.264 960×720 + AAC, MP3 128 kbps, GIF 480×360), base64 length == `bytes` and
   response < 256 KB, 2 KB cap → `too_large` 413, logs carry tool ids/timings only.
 
+### M3 — Worker client + wiring ✅ (implemented in `src/runner-host.js` + `src/runner.js`)
+
+- `src/runner-host.js`: Web Crypto HMAC-SHA256 signing (`x-runner-timestamp`, `x-runner-nonce`,
+  `x-runner-signature = HMAC(secret, ts\nnonce\nsha256hex(body))`), config guard
+  (`RUNNER_HOST_URL` + `RUNNER_HOST_SECRET`, ≥32 chars; https + public host, or plain http only
+  for loopback; no credentials/path/query/hash), manifest fetch + sanitising (only `py.*` →
+  `runner-python`, `ffmpeg.*` → `runner-ffmpeg`; approval always `ask`; ≤12 tools; schema props
+  ≤20, enum ≤30 strings of ≤80 chars, min/max, `required` de-duplicated and limited to kept
+  props; names/descriptions clipped), 5-minute manifest cache keyed by base URL with stale-list
+  fallback and `fresh:true` retry, and `callHostTool` with fixed error mapping: host 400 →
+  `invalid_args` 400, 401 → `runner_host_unauthorized` 502, 404 → `unknown_tool` 404, 413 →
+  `too_large` 413, 429 → `rate_limited` 429, 503 → `runner_busy` 503, 504 → `runner_timeout`
+  504, `runner_job_error` → 502, other/network → `runner_host_unreachable` 502. Redirects,
+  non-JSON replies, replies > 300 KB and replies for a different `toolId` are refused; request
+  bodies > 24 KB are refused before sending; host messages are scrubbed (URLs → `[link]`,
+  control chars stripped, ≤300 chars) and never carry the host URL or secret.
+- `src/runner.js`: `py.*` / `ffmpeg.*` ids go to the host only (`getHostToolState` → retry
+  `fresh:true` on a miss). Not configured → 503 `runner_host_not_configured`; host configured but
+  did not answer / rejected the signature → the host error code (502); answered without the tool
+  → 404 `unknown_tool`; otherwise Worker validates args against the sanitised host schema
+  (`invalid_args` 400) and calls the host. `listRunnerTools` adds `runnerHostConfigured`,
+  `runnerHostOnline`, `runnerHostTools` to `info`.
+- `src/worker.js`: `/api/tools` `info` carries the three `runnerHost*` fields; `/api/tools/run`
+  unchanged in shape.
+- `src/tools.js` + `src/tools-ui.jsx`: `runner-python` (🐍) and `runner-ffmpeg` (🎬) runtimes,
+  host status fields through `setRunnerTools`, Tool Library status line
+  (`data-runner-status`) showing online / offline / not connected, offline catalog text lists
+  HTTP, MCP, Python and FFmpeg. No layout change; no `src/index.css` change.
+- Tests: `node scripts/phase3b-runner-host-tests.mjs` → **289/289 passed (109 real-local, 180
+  unit)** (sections 9–11 cover signing vector vs `runner/auth.mjs`, config guard, schema
+  sanitising, manifest cache/TTL/fresh/stale/401/302/oversize, every `callHostTool` mapping, URL
+  masking, timeout, redirect refusal, big reply, wrong `toolId`; `runner.js` dispatch + Worker
+  routes; client gate; in-process Worker → real host e2e). Phase 3A suite still **117/117 passed
+  (116 mock, 1 real outbound)** (updated for `runner_host_not_configured`, `py.*`/`ffmpeg.*`
+  without host → 503, `zz.unknown` → 404, unknown runtime rejected).
+- Local `wrangler dev` (4.177.0) end-to-end with real host on loopback: `/api/tools` → 200 with
+  `runnerHostConfigured:true, runnerHostOnline:true, runnerHostTools:3` and tools
+  `py.script`, `ffmpeg.probe`, `ffmpeg.transcode`; `POST /api/tools/run` → 200 for
+  `py.script` (`json_stats`, `regex_extract`, `csv_summary`), `ffmpeg.probe`, and
+  `ffmpeg.transcode` `gif-480` (121,356 B GIF89a, base64 161,808 chars, under the 256 KB cap);
+  unknown script / extra arg / URL-as-media → 400 `invalid_args` (host-validated);
+  `zz.unknown` → 404 `unknown_tool`; no secret, host URL or port in any response.
+- Note: no Worker-side 12 KB text clip is applied to host results; `agent-runtime.js` still
+  clips what the model sees (4000 chars) and the log preview (500 chars), so a transcode's
+  base64 is not lost in the HTTP response but is not fed wholesale to the model.
+
 ### Next
 
-- **M3**: `src/runner-host.js` Worker client, `runner.js` dispatch (`py.*` / `ffmpeg.*`),
-  `tools.js` runtime enablement (`runner-python`, `runner-ffmpeg`), Tool Library status line,
-  rebuild `docs/`, local `wrangler dev` end-to-end run.
-- **M4**: deploy the image, user sets `RUNNER_HOST_URL` + `RUNNER_HOST_SECRET` in Cloudflare, live
-  verification, then the real-model Town Hall run when OpenRouter allows it.
+- **M4**: deploy the `runner/` image on a host reachable over HTTPS, then set
+  `RUNNER_HOST_URL` and `RUNNER_HOST_SECRET` as Cloudflare Worker secrets (user does this in the
+  Cloudflare dashboard; never in chat or files). Live verification: `/api/tools` shows the three
+  `runnerHost*` fields online with 3 tools, real `py.script` / `ffmpeg.probe` / `ffmpeg.transcode`
+  runs through `/api/tools/run`, wrong-secret and host-down failure modes, Tool Library status
+  line, then the real-model Town Hall run when OpenRouter allows it.
 - Docker image was not built here (no Docker daemon in this workspace); the host was run directly
   with Node for all real-local tests. The Dockerfile's `ffmpeg` package comes from Debian
   bookworm, which ships libx264 and libmp3lame like the local FFmpeg 5.1 build used in tests.
-- The Worker-side 12 KB text clip must not truncate a successful `ffmpeg.transcode` result (base64
-  is up to ~213 KB); M3 handles transcode results separately from text clipping, within the
-  256 KB host cap.
+- Host body cap is 16 KB, Worker host-client cap is 24 KB — a request that passes the Worker but
+  exceeds 16 KB is refused by the host with 413 `too_large` (mapped through).
