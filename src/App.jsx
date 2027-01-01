@@ -197,6 +197,7 @@ function Village() {
       creator.posts += 1; creator.views += views;
       s.posts += 1; s.views += views;
       addFeed(`🎬 <b>${creator.name}</b> posted “${topic.t}” — <b>${fmt(views)} views</b>${viral ? ' 🔥 SEMI-VIRAL!' : ''}`, viral ? 'viral' : 'post');
+
       // occasional merch from a popular post
       if (views > 4000 && Math.random() < 0.65) {
         const merch = pick(mine('merch'));
@@ -941,3 +942,4 @@ function Village() {
     </div>
   );
 }
+
