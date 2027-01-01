@@ -158,7 +158,6 @@ function Village() {
       s.feed = s.feed.slice(0, 60);
       return s;
     }
-
     const stamp = `Day ${s.day} · ${s.hour}:00`;
     const spendTokens = (n, agent) => {
       const used = Math.min(n, Math.max(s.tokensLeft, 0));
@@ -907,7 +906,7 @@ function Village() {
         />
       )}
       {showChannel && (
-        <ChannelStudioModal channel={town.channel} onClose={() => setShowChannel(false)} onChange={(next) => setTown(t => ({ ...t, channel: next }))} runnerTools={town.toolRegistry?.runner || []} runnerInfo={town.toolRegistry?.runnerInfo || null} />
+        <ChannelStudioModal channel={town.channel} onClose={() => setShowChannel(false)} onChange={(next) => setTown(t => ({ ...t, channel: next }))} runnerTools={town.toolRegistry?.runner || []} runnerInfo={town.toolRegistry?.runnerInfo || null} agents={town.agents || []} onRunAgent={(agentId, task, simulated) => handleRunAgentTask({ agentId, task, simulated })} />
       )}
       {showTools && (
         <ToolLibraryModal town={town} onClose={() => setShowTools(false)}
@@ -942,4 +941,3 @@ function Village() {
     </div>
   );
 }
-
