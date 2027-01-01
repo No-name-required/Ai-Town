@@ -291,14 +291,33 @@ a generic message), `runner_timeout` 504, `runner_job_error` 502, `too_large` 41
   clips what the model sees (4000 chars) and the log preview (500 chars), so a transcode's
   base64 is not lost in the HTTP response but is not fed wholesale to the model.
 
+### M4 — verified live (Render free Docker web service)
+
+- Host: `https://pixelton-runner.onrender.com` (Render Free plan, blueprint `render.yaml`,
+  `rootDir: runner`, health `/v1/health`, `RUNNER_HOST_PORT=10000`, `RUNNER_HOST_BIND=0.0.0.0`,
+  `RUNNER_HOST_RATE_MAX=60`, `RUNNER_MEDIA_ALLOW` set to one sample id `sample`). The user created
+  the service and set the matching `RUNNER_HOST_SECRET` on Render and Cloudflare; the secret was
+  never written here, in the repo, or printed.
+- Live Worker `https://ai-town.poopypantz52.workers.dev`: `/api/tools` →
+  `runnerHostConfigured:true, runnerHostOnline:true, runnerHostTools:3` (`py.script`,
+  `ffmpeg.probe`, `ffmpeg.transcode`, all `approval: ask` with runtime `runner-python` /
+  `runner-ffmpeg`); `httpAllowConfigured:false`.
+- `node scripts/phase3b-live-check.mjs` → **19 passed, 0 failed, 0 skipped**. Real runs through
+  `POST /api/tools/run` on the deployed host: `json_stats` (nodes=8), `regex_extract` (2 matches),
+  `csv_summary` (3 rows, 2 cols), `ffmpeg.probe` (1 stream, 2 s), `ffmpeg.transcode gif-480`
+  (61,246 B, base64 matches size, 80 KB reply); 400 `invalid_args` for unknown script, extra arg
+  and URL-as-media; 413 `too_large` for an oversized body; 403 `forbidden_origin` cross-origin;
+  404 `unknown_tool`; no secret or host URL in any reply.
+- Host directly: `/v1/health` 200 (0.11 s), unsigned `/v1/manifest` and `/v1/run` → 401, tampered
+  signature → 401.
+- Not tested: forced cold start (sleep + wake) and a wrong-secret live run — the cold-start path
+  is covered by unit tests and the README documents the first-call `runner_host_unreachable`
+  expectation; neither was induced on the live service to avoid keep-alive pings.
+
 ### Next
 
-- **M4**: deploy the `runner/` image on a host reachable over HTTPS, then set
-  `RUNNER_HOST_URL` and `RUNNER_HOST_SECRET` as Cloudflare Worker secrets (user does this in the
-  Cloudflare dashboard; never in chat or files). Live verification: `/api/tools` shows the three
-  `runnerHost*` fields online with 3 tools, real `py.script` / `ffmpeg.probe` / `ffmpeg.transcode`
-  runs through `/api/tools/run`, wrong-secret and host-down failure modes, Tool Library status
-  line, then the real-model Town Hall run when OpenRouter allows it.
+- Remaining optional check: real-model Town Hall run (`node scripts/phase2-live-check.mjs`)
+  whenever OpenRouter's free model allows it (was rate-limited).
 - Docker image was not built here (no Docker daemon in this workspace); the host was run directly
   with Node for all real-local tests. The Dockerfile's `ffmpeg` package comes from Debian
   bookworm, which ships libx264 and libmp3lame like the local FFmpeg 5.1 build used in tests.
