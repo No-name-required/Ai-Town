@@ -20,6 +20,7 @@ import {
   BufferError, readBufferConfig, listBufferOrganizations, resolveBufferOrgId, listBufferChannels,
   listBufferScheduledPosts, createBufferPost, uploadBufferAsset, SCHEDULED_CAP,
 } from './buffer.js';
+import { YoutubeError, youtubeConfigured, searchReusableRecitations } from './youtube.js';
 
 const PROVIDERS = {
   openrouter: {
@@ -340,9 +341,39 @@ async function handleBuffer(request, env, url) {
   return fail(404, 'not_found', 'Unknown API route.');
 }
 
+// ── YouTube research (Side Hustle Researcher): key stays in the Worker ───────
+function youtubeFail(err) {
+  if (err instanceof YoutubeError) return json({ ok: false, error: err.code, message: err.message }, err.status || 502);
+  return fail(502, 'youtube_error', `The YouTube lookup failed. (${String(err?.message || err).slice(0, 160)})`);
+}
+const YOUTUBE_BODY_BYTES = 4 * 1024;
+async function handleYoutube(request, env, url) {
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+  if (path === '/api/youtube/status') {
+    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');
+    return json({ ok: true, configured: youtubeConfigured(env) });
+  }
+  if (path === '/api/youtube/search') {
+    if (method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.');
+    const origin = request.headers.get('Origin');
+    if (origin && origin !== url.origin) return fail(403, 'forbidden_origin', 'Cross-origin requests are not allowed.');
+    const { body, error } = await readJsonBody(request, YOUTUBE_BODY_BYTES);
+    if (error) return error;
+    const lim = bufferRateOk();
+    if (!lim.ok) return json({ ok: false, error: 'rate_limited', message: 'Too many searches — wait a moment.' }, 429, { 'Retry-After': String(lim.retryAfter) });
+    try {
+      const r = await searchReusableRecitations(env, { query: body.query, maxResults: body.maxResults });
+      return json({ ok: true, configured: true, query: r.query, candidates: r.candidates });
+    } catch (err) { return youtubeFail(err); }
+  }
+  return fail(404, 'not_found', 'Unknown YouTube route.');
+}
+
 async function handleApi(request, env, url) {
   const path = url.pathname;
   if (path.startsWith('/api/buffer/')) return handleBuffer(request, env, url);
+  if (path.startsWith('/api/youtube/')) return handleYoutube(request, env, url);
   const method = request.method.toUpperCase();
   if (path === '/api/health') {
     return json({ ok: true, note: 'Village simulation runs in the browser; this endpoint is a placeholder for future agent API keys.', gateway: true });
