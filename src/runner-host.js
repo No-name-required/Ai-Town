@@ -25,7 +25,9 @@ export const MIN_HOST_SECRET_LENGTH = 32;
 export const HOST_CACHE_TTL_MS = 5 * 60 * 1000;
 export const HOST_TIMEOUT_MS = 25000;
 export const HOST_MANIFEST_TIMEOUT_MS = 6000;
-export const MAX_HOST_RESPONSE_CHARS = 300 * 1024;
+// Phase 4 Stage 2: the 9:16 render preset can return up to 1.2 MB of video as
+// base64 (~1.6 M chars), so the reply cap covers that plus the JSON envelope.
+export const MAX_HOST_RESPONSE_CHARS = 2200 * 1024;
 export const MAX_HOST_BODY_CHARS = 24 * 1024;
 const MAX_HOST_TOOLS = 12;
 const MAX_SCHEMA_PROPS = 20;
