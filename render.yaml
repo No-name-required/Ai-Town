@@ -1,0 +1,29 @@
+# Render blueprint — free Docker web service for the Pixelton runner host (Phase 3B).
+# Deploy: Render Dashboard → New → Blueprint → pick this repo. No card, free instance only.
+#
+# The runner needs RUNNER_HOST_SECRET (>=32 chars) at deploy time; Render prompts for it
+# because of `sync: false`. Nothing secret is stored in this file or the image.
+services:
+  - type: web
+    name: pixelton-runner
+    runtime: docker
+    plan: free
+    region: oregon
+    rootDir: runner
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /v1/health
+    envVars:
+      - key: RUNNER_HOST_BIND
+        value: 0.0.0.0
+      # Render routes traffic to PORT (10000 by default); keep the host on the same port.
+      - key: RUNNER_HOST_PORT
+        value: 10000
+      - key: RUNNER_HOST_SECRET
+        sync: false
+      # Optional: FFmpeg jobs appear only when at least one https media source is allowlisted.
+      # Format: id=https://host/path.mp4,id2=https://host/other.mp4 — ids are opaque labels.
+      - key: RUNNER_MEDIA_ALLOW
+        sync: false
+      # Free instances are small: stay well inside the 2-concurrent / 120-per-minute default.
+      - key: RUNNER_HOST_RATE_MAX
+        value: 60
