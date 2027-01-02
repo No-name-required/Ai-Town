@@ -7,7 +7,7 @@
 // Security: no shell, fixed argv, the video id is checked against ^[A-Za-z0-9_-]{11}$,
 // the only network host involved is YouTube (through yt-dlp), scratch dir per job,
 // wall-clock limited, download size and output size capped.
-import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runProcess } from './process.mjs';
@@ -46,6 +46,31 @@ function jobEnv(workdir) {
   };
 }
 
+// YouTube refuses downloads from datacenter IPs with “Sign in to confirm you’re not a bot”
+// unless the request carries cookies from a signed-in browser session. The cookies are
+// supplied by the operator as the YOUTUBE_COOKIES secret (Render env var, never in code or
+// logs): either the raw Netscape cookies.txt text or its base64. They are written to a
+// private temp file per job and deleted with the job's scratch directory.
+export function normalizeCookies(raw) {
+  if (typeof raw !== 'string') return '';
+  let text = raw.trim();
+  if (!text) return '';
+  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) text = text.slice(1, -1).trim();
+  const b64 = text.replace(/\s+/g, '');
+  if (!text.includes('\t') && /^[A-Za-z0-9+/]+={0,2}$/.test(b64) && b64.length % 4 === 0 && b64.length >= 16) {
+    try {
+      const decoded = Buffer.from(b64, 'base64').toString('utf8');
+      if (decoded.includes('\t') || /^#\s*(Netscape|HttpOnly)/i.test(decoded)) text = decoded.trim();
+    } catch {}
+  }
+  // yt-dlp only accepts a Netscape cookie file: every non-comment line needs 7 tab-separated fields.
+  const lines = text.split(/\r?\n/).map((l) => l.replace(/\r$/, ''));
+  const looksLikeCookies = lines.some((l) => l.trim() && !l.startsWith('#') && l.split('\t').length >= 7);
+  if (!looksLikeCookies) return '';
+  if (!/^#\s*Netscape HTTP Cookie File/i.test(lines[0] || '')) lines.unshift('# Netscape HTTP Cookie File');
+  return lines.join('\n').trimEnd() + '\n';
+}
+
 function clampClipTimeout(v) {
   return Math.max(10000, Math.min(CLIP_TIMEOUT_MS, Number(v) || CLIP_TIMEOUT_MS));
 }
@@ -80,12 +105,21 @@ export async function runClipJob(args, opts = {}) {
   const started = Date.now();
   const env = jobEnv(workdir);
   try {
+    // 0. Optional YouTube cookies (YOUTUBE_COOKIES secret) so downloads from this server IP pass
+    //    YouTube's bot check. Written to a private file inside the job's scratch dir.
+    const cookiesText = normalizeCookies(opts.cookies ?? process.env.YOUTUBE_COOKIES ?? '');
+    let cookiesFile = null;
+    if (cookiesText) {
+      cookiesFile = path.join(workdir, 'cookies.txt');
+      await writeFile(cookiesFile, cookiesText, { mode: 0o600 });
+    }
     // 1. Download the single video with yt-dlp (fixed argv; the id is validated above).
     const dl = await runProcess({
       cmd: ytdlpBin,
       args: [
         '--no-playlist', '--no-warnings', '--no-progress', '--no-part', '--no-mtime', '--restrict-filenames',
         '--socket-timeout', '20', '--retries', '2',
+        ...(cookiesFile ? ['--cookies', cookiesFile] : []),
         '--max-filesize', String(CLIP_MAX_SOURCE_BYTES),
         '-f', 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[ext=mp4]/best',
         '--merge-output-format', 'mp4',
@@ -97,7 +131,8 @@ export async function runClipJob(args, opts = {}) {
       env,
     });
     if (dl.code !== 0) {
-      throw new RunnerHostError('runner_job_error', 'The download failed — YouTube refused the request, the video is unavailable, or it is larger than the download cap.', 502);
+      const hint = cookiesFile ? '' : ' Tip: YouTube blocks datacenter IPs — add a YOUTUBE_COOKIES secret to the runner service.';
+      throw new RunnerHostError('runner_job_error', `The download failed — YouTube refused the request, the video is unavailable, or it is larger than the download cap.${hint}`, 502);
     }
     let source = null;
     for (const f of await readdir(workdir)) {
