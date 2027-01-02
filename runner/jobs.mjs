@@ -14,10 +14,14 @@ import {
   runFfmpegProbe,
   runFfmpegTranscode,
 } from './media.mjs';
-import { CLIP_TOOL_ID, CLIP_TIMEOUT_MS, clipManifest, runClipJob } from './clip.mjs';
+import {
+  AUDIO_TOOL_ID, CLIP_TOOL_ID, CLIP_TIMEOUT_MS, VIDEO_TOOL_ID,
+  audioManifest, clipManifest, runAudioJob, runClipJob, runVideoJob, videoManifest,
+  ALOULA_TOOL_ID, DM_TOOL_ID, aloulaManifest, dailymotionManifest, runAloulaJob, runDailymotionJob,
+} from './clip.mjs';
 
 export const SERVICE = 'pixelton-runner';
-export const VERSION = '0.4.0';
+export const VERSION = '0.6.0';
 export const PY_SCRIPT_TOOL_ID = 'py.script';
 export const JOB_TIMEOUT_MS = 20000;
 
@@ -74,7 +78,7 @@ export function pyScriptManifest() {
 export function manifest(opts = {}) {
   const allow = opts.mediaAllow || parseMediaAllow(process.env.RUNNER_MEDIA_ALLOW || '');
   const mediaIds = [...allow.entries.keys()];
-  return { ok: true, service: SERVICE, version: VERSION, tools: [pyScriptManifest(), ...ffmpegManifests(mediaIds), clipManifest()] };
+  return { ok: true, service: SERVICE, version: VERSION, tools: [pyScriptManifest(), ...ffmpegManifests(mediaIds), clipManifest(), videoManifest(), audioManifest(), dailymotionManifest(), aloulaManifest()] };
 }
 
 function validateValue(key, value, spec, errors) {
@@ -182,6 +186,22 @@ export async function runJob(toolId, args, opts = {}) {
   if (id === CLIP_TOOL_ID) {
     if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new RunnerHostError('invalid_args', '"args" must be a JSON object like { "videoId": "…", "startSec": 0, "durationSec": 45 }.', 400);
     return runClipJob(args, { ...opts, timeoutMs: CLIP_TIMEOUT_MS });
+  }
+  if (id === VIDEO_TOOL_ID) {
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new RunnerHostError('invalid_args', '"args" must be a JSON object like { "path": "/media/video/full/…/1080p/001_Al-Fatihah.mp4", "startSec": 0, "durationSec": 40 }.', 400);
+    return runVideoJob(args, { ...opts, timeoutMs: CLIP_TIMEOUT_MS });
+  }
+  if (id === AUDIO_TOOL_ID) {
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new RunnerHostError('invalid_args', '"args" must be a JSON object like { "path": "/haramain/…/x.mp3", "startSec": 0, "durationSec": 45, "lines": ["…"] }.', 400);
+    return runAudioJob(args, { ...opts, timeoutMs: CLIP_TIMEOUT_MS });
+  }
+  if (id === DM_TOOL_ID) {
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new RunnerHostError('invalid_args', '"args" must be a JSON object like { "path": "/embed/video/x4z40zm", "startSec": 0, "durationSec": 45 }.', 400);
+    return runDailymotionJob(args, { ...opts, timeoutMs: CLIP_TIMEOUT_MS });
+  }
+  if (id === ALOULA_TOOL_ID) {
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new RunnerHostError('invalid_args', '"args" must be a JSON object like { "path": "/aloula/quran/1798915080", "startSec": 0, "durationSec": 60 }.', 400);
+    return runAloulaJob(args, { ...opts, timeoutMs: CLIP_TIMEOUT_MS });
   }
   throw new RunnerHostError('unknown_tool', `No runner job handles "${id.slice(0, 64)}".`, 404);
 }
