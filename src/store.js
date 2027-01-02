@@ -1,4 +1,4 @@
-import { ROLES, makeAgents, buildAreas, makeCrewAgents, makeCrewArea, crewHomeOf, STARTER_IDS } from './data.js';
+import { ROLES, makeAgents, buildAreas, makeCrewAgents, makeCrewArea, CREW_AREA, crewHomeOf, STARTER_IDS } from './data.js';
 import { normToolRegistry, normGrantMap, normToolLog, normToolPending, normQueue } from './tools.js';
 import { normModelLab, normModelAssignment } from './bench.js';
 import { emptyModelUsage, normModelUsage } from './agent-runtime.js';
@@ -75,12 +75,13 @@ function normAreas(list, agents) {
 }
 
 function freshState() {
-  // The dashboard village holds the Side Hustle crew's sub-agent houses
-  // (Researcher, Editor, Poster → three houses in “Side Hustle HQ”).
+  // The dashboard village holds the Side Hustle crew's houses: the bigger
+  // Manager house plus the three sub-agents (Researcher, Editor, Poster) in
+  // “Side Hustle HQ”. Sub-agents report to the Manager; the Manager reports to the Town Hall.
   const agents = makeCrewAgents();
   const areas = [makeCrewArea()];
   return {
-    crewHomes: true,
+    crewHomes: true, crewManagerHome: true,
     day: 1, hour: 9, running: true, sleeping: false, sleepLeft: 0,
     tokenBudget: 100000, tokensLeft: 100000, tokensUsed: 0,
     balance: 0, revenue: 0, spent: 0, adBudget: 100, adSpent: 0, cardLimit: 200,
@@ -147,6 +148,17 @@ function loadState() {
       const ar = s.areas.find(x => x.memberIds.includes(a.id));
       return { ...a, areaId: ar ? ar.id : (s.areas[0]?.id || null) };
     });
+    // Saves made after the crew-houses switch but before the Manager had a
+    // house hold exactly the 3 sub-agent houses — add the bigger Manager house
+    // once (it becomes the area leader, so reports go sub-agents → Manager → Hall).
+    const CREW3 = ['crew-researcher', 'crew-editor', 'crew-poster'];
+    if (s.crewHomes && !s.crewManagerHome && s.agents.length === 3 && CREW3.every(id => s.agents.some(a => a.id === id))) {
+      const mgr = makeCrewAgents().find(a => a.id === 'crew-manager');
+      s.agents = [mgr, ...s.agents];
+      const ar = s.areas.find(x => x.id === CREW_AREA.id);
+      if (ar) { ar.memberIds = ['crew-manager', ...(ar.memberIds || []).filter(id => id !== 'crew-manager')]; ar.leaderId = 'crew-manager'; }
+      s.crewManagerHome = true;
+    }
     // basic numeric guards (older saves may miss fields added later)
     ['tokensLeft', 'tokenBudget', 'tokensUsed', 'day', 'hour', 'revenue', 'goal', 'adSpent', 'adBudget', 'cardLimit', 'views', 'posts', 'shirtSales', 'autonomy'].forEach(k => {
       if (!Number.isFinite(s[k])) s[k] = freshState()[k];
@@ -189,7 +201,7 @@ function clampToCircle(sx, sy, limit) {
   return [MAP_CIRCLE.cx + dx * k, MAP_CIRCLE.cy + dy * k];
 }
 // doorstep offsets (screen units) for 1..4+ houses around an area centre
-const DOORSTEP = [[0, 0], [[-4.6, 0], [4.6, 0]], [[0, -3.1], [-4.7, 2.2], [4.7, 2.2]], [[-4.7, -2.6], [4.7, -2.6], [-4.7, 2.6], [4.7, 2.6]]];
+const DOORSTEP = [[0, 0], [[-4.6, 0], [4.6, 0]], [[0, -3.1], [-4.7, 2.2], [4.7, 2.2]], [[-5.6, -4.6], [5.6, -4.6], [-5.6, 5.0], [5.6, 5.0]]];
 function doorstep(n, mi) {
   if (n === 1) return DOORSTEP[0];
   if (n <= 4) return DOORSTEP[n - 1][mi] || [0, 0];
