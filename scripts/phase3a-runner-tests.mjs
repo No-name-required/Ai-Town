@@ -128,7 +128,6 @@ const ENV_HTTP = { RUNNER_HTTP_ALLOW: 'api.example.com, example.com' };
   });
   r = await expectError(() => runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/slow' }, neverFetch, { timeoutMs: 30 }), 'timeout', 504);
   check('slow upstream → timeout 504', r.ok && /timed out/i.test(r.detail), r.detail);
-
   // oversized response
   const bigFetch = async () => new Response('A'.repeat(40000), { status: 200, headers: { 'content-type': 'text/plain' } });
   const big = await runHttpFetch(ENV_HTTP, { url: 'https://api.example.com/big' }, bigFetch);
@@ -567,6 +566,19 @@ group('11. Saved village data preserved');
   mem.set(store.LS_KEY, JSON.stringify(threeHouse));
   const upgraded = store.loadState();
   check('3-house crew save gets the bigger Manager house once (as area leader)', upgraded.agents.length === 4 && upgraded.agents[0].id === 'crew-manager' && upgraded.areas[0].memberIds[0] === 'crew-manager' && upgraded.areas[0].leaderId === 'crew-manager', `${upgraded.agents.map((a) => a.id).join(',')} · leader ${upgraded.areas[0].leaderId}`);
+  // reloading does not add the Manager house twice, and a deleted Manager house stays deleted
+  mem.set(store.LS_KEY, JSON.stringify(upgraded));
+  const again = store.loadState(); mem.set(store.LS_KEY, JSON.stringify(again));
+  check('Manager house is added only once across reloads', again.agents.filter((a) => a.id === 'crew-manager').length === 1 && again.agents.length === 4 && store.loadState().agents.length === 4 && again.crewManagerHome === true, `${again.agents.length} houses · flag ${again.crewManagerHome}`);
+  mem.set(store.LS_KEY, JSON.stringify({ ...again, agents: again.agents.filter((a) => a.id !== 'crew-manager'), areas: [{ ...again.areas[0], memberIds: again.areas[0].memberIds.filter((id) => id !== 'crew-manager') }] }));
+  check('a town where the user removed the Manager house is not re-upgraded', store.loadState().agents.length === 3 && !store.loadState().agents.some((a) => a.id === 'crew-manager'), `${store.loadState().agents.length} houses`);
+  // real clock stamps: feed + reports use real date-time, old simulated stamps become “earlier”
+  { const rs = store.realStamp(Date.UTC(2027, 0, 2, 15, 7)); const now = Date.now(); const rs2 = store.realStamp(now);
+    const d = new Date(now), p2 = (n) => String(n).padStart(2, '0');
+    const expect = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+    check('realStamp gives real YYYY-MM-DD HH:MM local time', /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(rs) && rs2 === expect, `${rs} / ${rs2}`); }
+  mem.set(store.LS_KEY, JSON.stringify({ ...saved, crewHomes: true, crewManagerHome: true, agents: store.freshState().agents, areas: store.freshState().areas, feed: [{ id: 1, t: 'Day 3 · 18:00', text: 'old fake', kind: 'info' }, { id: 2, t: '2027-01-02 11:42', text: 'real', kind: 'info' }], ledger: [{ id: 1, text: 'x', amt: 1, stamp: 'Day 3 · 18:00' }] }));
+  { const ld = store.loadState(); check('old simulated feed/ledger stamps are relabelled “earlier”, real ones kept', ld.feed[0].t === 'earlier' && ld.feed[1].t === '2027-01-02 11:42' && ld.ledger[0].stamp === 'earlier', `${ld.feed.map((f) => f.t).join(' | ')} · ledger ${ld.ledger[0].stamp}`); }
   // the old untouched 9-villager starter moves over to the crew houses once
   const legacyAgents = ['creator-0', 'creator-1', 'creator-2', 'writer-0', 'writer-1', 'writer-2', 'merch-0', 'merch-1', 'merch-2'].map((id) => ({ id, name: id, roleId: id.split('-')[0], areaId: null }));
   mem.set(store.LS_KEY, JSON.stringify({ ...saved, crewHomes: undefined, agents: legacyAgents, areas: [], townName: 'Old Starter' }));
