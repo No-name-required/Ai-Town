@@ -89,12 +89,24 @@ const postJson = (path, body) => requestJson(path, { method: 'POST', body: JSON.
 // Cloudflare Worker; keys stay on the server.
 export function makeHustleIo() {
   return {
-    search: async ({ query }) => {
-      const r = await postJson('api/youtube/search', { query });
-      return r.ok ? { ok: true, candidates: Array.isArray(r.candidates) ? r.candidates : [] } : { ok: false, error: r.message || r.error };
+    // Researcher: video → quran-karim.org, audio → haramain.info, oncam → Dailymotion,
+    // haram → Aloula (all fetched by the Worker).
+    search: async ({ kind, exclude }) => {
+      const k = ['audio', 'video', 'oncam', 'haram'].includes(kind) ? kind : 'video';
+      const r = await postJson('api/sources/search', { kind: k, exclude: Array.isArray(exclude) ? exclude : [] });
+      return r.ok ? { ok: true, candidates: Array.isArray(r.candidates) ? r.candidates : [], kind: r.kind || k } : { ok: false, error: r.message || r.error };
     },
-    clip: async ({ videoId, startSec, durationSec }) => {
-      const r = await postJson('api/tools/run', { toolId: 'clip.youtube', args: { videoId, startSec, durationSec } });
+    // Editor: one runner tool per source. Only the fixed media path + cut (and the
+    // factual caption lines for audio) are sent — never a URL, filter or codec.
+    clip: async (a = {}) => {
+      const source = a.source || 'youtube';
+      const toolId = source === 'qurankarim' ? 'clip.video' : source === 'haramain' ? 'clip.audio' : source === 'dailymotion' ? 'clip.dailymotion' : source === 'aloula' ? 'clip.aloula' : 'clip.youtube';
+      const args = source === 'haramain'
+        ? { path: a.mediaPath, startSec: a.startSec, durationSec: a.durationSec, lines: Array.isArray(a.lines) ? a.lines : [] }
+        : source === 'qurankarim' || source === 'dailymotion' || source === 'aloula'
+          ? { path: a.mediaPath, startSec: source === 'aloula' ? 0 : a.startSec, durationSec: a.durationSec }
+          : { videoId: a.videoId, startSec: a.startSec, durationSec: a.durationSec };
+      const r = await postJson('api/tools/run', { toolId, args });
       if (!r.ok || !r.result) return { ok: false, error: r.message || r.error || 'The clip job failed.' };
       return { ok: true, clip: r.result };
     },
@@ -122,11 +134,12 @@ export async function fetchBufferChannels() {
   return r.ok && Array.isArray(r.channels) ? r.channels : [];
 }
 export async function fetchServiceStatus() {
-  const [yt, buf] = await Promise.all([requestJson('api/youtube/status'), requestJson('api/buffer/status')]);
+  const [src, buf] = await Promise.all([requestJson('api/sources/status'), requestJson('api/buffer/status')]);
   return {
-    youtube: yt.ok ? yt.configured === true : false,
+    sources: src.ok ? src.configured === true : false,
     buffer: buf.ok ? buf.configured === true : false,
-    youtubeError: yt.ok ? null : (yt.message || yt.error),
+    sourceList: src.ok && src.sources ? src.sources : null,
+    sourcesError: src.ok ? null : (src.message || src.error),
     bufferError: buf.ok ? null : (buf.message || buf.error),
   };
 }
