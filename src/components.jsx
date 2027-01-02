@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { ROLES, fmt, money } from './data.js';
+import { ROLES, CREW_HOMES, CREW_MANAGER, fmt, money } from './data.js';
 import { PROVIDERS, ROLE_PERSONAS, askAgent } from './brain.js';
-import { roleOf, brainReady, isDemo, firstName } from './store.js';
+import { roleOf, roleLabel, crewHomeOf, brainReady, isDemo, firstName, MAP_CIRCLE } from './store.js';
 import { AgentToolsPanel } from './tools-ui.jsx';
 
 function Stat({ label, value, sub, pulse }) {
@@ -12,22 +12,24 @@ function TownMap({ town, selectedId, selectedAreaId, onSelect, onSelectArea, onO
   const W = 100, H = 78;
   const areas = town.areas || [];
   return (
-    <svg className="map" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Map of the AI village, grouped into areas">
+    <svg className="map" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Map of the Side Hustle crew village, grouped into areas">
       <defs>
         <radialGradient id="grass" cx="50%" cy="46%" r="55%">
           <stop offset="0%" stopColor="#8fe388" /><stop offset="70%" stopColor="#5ec96a" /><stop offset="100%" stopColor="#3aa655" />
         </radialGradient>
       </defs>
       <rect x="0" y="0" width="100" height="78" fill="#7ec8e3" />
-      <ellipse cx="50" cy="49" rx="47" ry="29" fill="url(#grass)" stroke="#2f8f46" strokeWidth="0.7" />
+      {/* the grey dotted circle — every area and house sits inside it */}
+      <circle cx={MAP_CIRCLE.cx} cy={MAP_CIRCLE.cy} r={MAP_CIRCLE.r} fill="url(#grass)" stroke="#6b7280" strokeWidth="0.85" strokeDasharray="1.8 1.3" strokeLinecap="round" />
       {/* area clusters (2–3 houses each) */}
       {areas.map(ar => {
         if (ar.cx == null) return null;
         const sel = selectedAreaId === ar.id;
         return (
           <g key={'area' + ar.id} className="area-cluster" onClick={() => onSelectArea && onSelectArea(sel ? null : ar.id)} style={{ cursor: 'pointer' }}>
-            <ellipse cx={ar.cx} cy={ar.cy + 1.2} rx="7.3" ry="5.3" fill={sel ? 'rgba(255,214,10,.28)' : 'rgba(255,255,255,.18)'} stroke={sel ? '#fff' : 'rgba(255,255,255,.75)'} strokeWidth="0.45" strokeDasharray={sel ? 'none' : '1.6 1.1'} />
-            <text x={ar.cx} y={ar.cy - 4.4} fontSize="1.6" textAnchor="middle" fontWeight="900" fill="#0e3319" stroke="#eaffea" strokeWidth="0.3" paintOrder="stroke">{ar.name}</text>
+            <ellipse cx={ar.cx} cy={ar.cy - 1} rx="7.8" ry="6.5" fill={sel ? 'rgba(255,214,10,.28)' : 'rgba(255,255,255,.18)'} stroke={sel ? '#fff' : 'rgba(255,255,255,.85)'} strokeWidth="0.45" strokeDasharray={sel ? 'none' : '1.6 1.1'} />
+            <text x={ar.cx} y={ar.cy - 8.5} fontSize="1.6" textAnchor="middle" fontWeight="900" fill="#0e3319" stroke="#eaffea" strokeWidth="0.3" paintOrder="stroke">{ar.name}</text>
+            {(ar.memberIds || []).length === 0 && <text x={ar.cx} y={ar.cy - 0.4} fontSize="1.4" textAnchor="middle" fontWeight="800" fill="#29502f" stroke="#eaffea" strokeWidth="0.25" paintOrder="stroke">empty area</text>}
           </g>
         );
       })}
@@ -35,12 +37,13 @@ function TownMap({ town, selectedId, selectedAreaId, onSelect, onSelectArea, onO
       {town.agents.map(a => <line key={'p' + a.id} x1="50" y1="42" x2={a.x} y2={a.y * 0.78 + 8} stroke="#e8d8a8" strokeWidth="1.1" opacity="0.7" />)}
       {/* centre hall — Town Hall */}
       <g transform="translate(46.2,36)" className="town-hall" onClick={() => onOpenHall && onOpenHall()} style={{ cursor: 'pointer' }}>
-        <title>Town Hall — click to see area reports</title>
+        <title>Town Hall — the Manager works here · click to see area reports</title>
         <rect x="0" y="2.2" width="7.6" height="4.6" rx="0.6" fill="#fffaf0" stroke="#8a6d3b" strokeWidth="0.25" />
         <path d="M-0.6 2.4 L3.8 -1 L8.2 2.4 Z" fill="#ef6461" stroke="#8a6d3b" strokeWidth="0.25" />
         <text x="3.8" y="5.6" fontSize="1.5" textAnchor="middle">🏛️</text>
         <text x="3.8" y="-1.9" fontSize="1.7" textAnchor="middle" fontWeight="900" fill="#7a2d1b" stroke="#fff3d6" strokeWidth="0.3" paintOrder="stroke">TOWN HALL</text>
       </g>
+      <text x="50" y="46.6" fontSize="1.45" textAnchor="middle" fontWeight="900" fill="#12331b" stroke="#eaffea" strokeWidth="0.3" paintOrder="stroke">{CREW_MANAGER.emoji} Manager works here</text>
       {/* message / report lines */}
       {town.xfers.slice(0, 20).map(x => {
         const a = town.agents.find(v => v.id === x.from);
@@ -71,23 +74,24 @@ function TownMap({ town, selectedId, selectedAreaId, onSelect, onSelectArea, onO
           </g>
         );
       })}
-      <text x="50" y="74" fontSize="2" textAnchor="middle" fill="#eaffea" fontWeight="700">{town.townName} — {town.agents.length} agents · one shared goal: {money(town.goal)}</text>
+      <text x="50" y="75.5" fontSize="2" textAnchor="middle" fill="#eaffea" fontWeight="700">{town.townName} — {town.agents.length} house{town.agents.length === 1 ? '' : 's'} · {areas.length} area{areas.length === 1 ? '' : 's'} · goal: {money(town.goal)}</text>
     </svg>
   );
 }
 
 function AgentDrawer({ agent, town, onClose, onRename, onSaveCfg, onRemove, onMoveArea, onSetGrant }) {
   const r = roleOf(agent.roleId);
+  const home = crewHomeOf(agent);
   const [name, setName] = React.useState(agent.name);
   React.useEffect(() => setName(agent.name), [agent.id, agent.name]);
-  const myArea = (town.areas || []).find(ar => ar.id === agent.areaId) || (town.areas || []).find(ar => (ar.memberIds || []).includes(agent.id));
+  const myArea = (town.areas || []).find(ar => (ar.memberIds || []).includes(agent.id)) || (town.areas || []).find(ar => ar.id === agent.areaId);
   return (
     <div className="drawer-backdrop" onClick={onClose}>
       <aside className="drawer" onClick={e => e.stopPropagation()} aria-label={`Agent ${agent.name}`}>
         <button className="close" onClick={onClose} aria-label="Close">✕</button>
         <div className="drawer-emoji" style={{ background: r.roof }}>{agent.emoji}</div>
         <h3>{agent.name}{agent.live ? <> <span className="live-pill">{isDemo(agent) ? '🎭 demo brain' : '🤖 live AI'}</span></> : ''}</h3>
-        <p className="muted">{r.name} — {r.blurb}</p>
+        <p className="muted">{home ? `${home.name} (Side Hustle crew sub-agent) — ${home.duty}` : `${r.name} — ${r.blurb}`}</p>
         <dl>
           <div><dt>Status</dt><dd>{agent.status}{agent.currentTask ? ` · ${agent.currentTask}` : ''}</dd></div>
           <div><dt>Posts / views</dt><dd>{agent.posts} posts · {fmt(agent.views)} views</dd></div>
@@ -105,11 +109,10 @@ function AgentDrawer({ agent, town, onClose, onRename, onSaveCfg, onRemove, onMo
                 <select value={myArea.id} data-move-area onChange={e => { if (e.target.value === myArea.id) return; onMoveArea(e.target.value); }}>
                   {(town.areas || []).map(ar => {
                     const count = (ar.memberIds || []).length;
-                    const full = count >= 3 && ar.id !== myArea.id;
-                    return <option key={ar.id} value={ar.id} disabled={full}>{ar.name} ({count} houses{full ? ' · full' : ''})</option>;
+                    return <option key={ar.id} value={ar.id}>{ar.name} ({count} house{count === 1 ? '' : 's'})</option>;
                   })}
                 </select>
-                <span className="muted small">Areas hold 2–3 houses — full areas can’t take another neighbour.</span>
+                <span className="muted small">Move this house into any area — add a new area with “＋ Add Area” below the map.</span>
               </label>
             )}
           </section>
@@ -129,16 +132,19 @@ function AgentDrawer({ agent, town, onClose, onRename, onSaveCfg, onRemove, onMo
 }
 
 // ── Areas strip under the map ───────────────────────────────────────────────
-function AreasPanel({ town, selectedAreaId, onSelectArea, onSelectAgent, onSetTask, onSetLeader, onSetName, onReport, reporting, onShuffle, onDeleteArea }) {
+function AreasPanel({ town, selectedAreaId, onSelectArea, onSelectAgent, onSetTask, onSetLeader, onSetName, onReport, reporting, onShuffle, onDeleteArea, onAddArea }) {
   const areas = town.areas || [];
   const byId = new Map(town.agents.map(a => [a.id, a]));
   return (
     <section className="areas-strip">
       <div className="areas-head">
-        <h3>🏘️ Areas — 2–3 houses each, each with its own task</h3>
-        <button type="button" className="btn ghost small" onClick={onShuffle}>↻ Reshuffle areas</button>
+        <h3>🏘️ Areas — one house per crew sub-agent, each area with its own task</h3>
+        <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          {onAddArea && <button type="button" className="btn small" data-add-area-btn onClick={() => onAddArea()}>＋ Add Area</button>}
+          <button type="button" className="btn ghost small" onClick={onShuffle}>↻ Reshuffle areas</button>
+        </span>
       </div>
-      <p className="muted small">Click an area card (or its cluster on the map) to open it. Set its task, pick its leader, then hit <b>Report to Town Hall</b> — reports land in the Hall inbox and the town feed.</p>
+      <p className="muted small">Click an area card (or its cluster on the map) to open it. Set its task, pick its leader, then hit <b>Report to Town Hall</b> — reports land in the Hall inbox and the town feed. “＋ Add Area” drops a brand-new empty area on the map; move a house into it from the house’s drawer.</p>
       <div className="area-cards">
         {areas.map(ar => {
           const members = (ar.memberIds || []).map(id => byId.get(id)).filter(Boolean);
@@ -149,19 +155,20 @@ function AreasPanel({ town, selectedAreaId, onSelectArea, onSelectAgent, onSetTa
             <article key={ar.id} className={`area-card ${sel ? 'on' : ''}`}>
               <button type="button" className="area-card-head" data-area-head={ar.id} onClick={() => onSelectArea(sel ? null : ar.id)}>
                 <span className="area-name">{ar.name}</span>
-                <span className="area-meta">{members.length} houses · {fmt(views)} views</span>
+                <span className="area-meta">{members.length} house{members.length === 1 ? '' : 's'} · {fmt(views)} views</span>
               </button>
               <p className="area-task">🎯 “{ar.task || 'No task yet — set one below'}”</p>
               <p className="area-leader">👑 Leader: <b>{leader ? leader.name : '—'}</b>{ar.lastReportAt ? <> · last report {ar.lastReportAt}</> : ''}</p>
               <div className="area-members">
                 {members.map(m => (
                   <button key={m.id} type="button" className="area-member" data-member={m.id} onClick={() => onSelectAgent(m.id)}>
-                    {m.id === ar.leaderId ? '👑 ' : ''}{m.name}{m.live ? ' 🤖' : ''} <span>{roleOf(m.roleId).name}</span>
+                    {m.id === ar.leaderId ? '👑 ' : ''}{m.emoji} {m.name}{m.live ? ' 🤖' : ''} <span>{roleLabel(m)}</span>
                   </button>
                 ))}
+                {members.length === 0 && <span className="muted small">No houses in this area yet — move a house in from its drawer.</span>}
               </div>
               {ar.note && <p className="area-note">🏛️ Latest: “{ar.note}”</p>}
-              <button type="button" className="btn small" disabled={reporting && reporting.has(ar.id)} onClick={() => onReport(ar.id)}>{reporting && reporting.has(ar.id) ? `${leader && isDemo(leader) ? '🎭' : '🤖'} Writing live report…` : leader && brainReady(leader) ? (isDemo(leader) ? '🎭 Report to Town Hall (demo brain)' : '🤖 Report to Town Hall (live AI)') : '🏛️ Report to Town Hall'}</button>
+              <button type="button" className="btn small" disabled={!leader || (reporting && reporting.has(ar.id))} onClick={() => onReport(ar.id)}>{!leader ? '🏛️ Report to Town Hall (no houses yet)' : reporting && reporting.has(ar.id) ? `${leader && isDemo(leader) ? '🎭' : '🤖'} Writing live report…` : leader && brainReady(leader) ? (isDemo(leader) ? '🎭 Report to Town Hall (demo brain)' : '🤖 Report to Town Hall (live AI)') : '🏛️ Report to Town Hall'}</button>
               <button type="button" className="btn ghost small" onClick={() => { const n = window.prompt('Rename this area:', ar.name); if (n && n.trim()) onSetName(ar.id, n.trim()); }}>✏️ Rename area</button>
               {onDeleteArea && <button type="button" className="btn ghost small danger" data-delete-area={ar.id} title={`Delete ${ar.name} and its ${members.length} house${members.length === 1 ? '' : 's'}`} onClick={() => onDeleteArea(ar.id)}>🗑 Delete area</button>}
             </article>
@@ -187,7 +194,7 @@ function AreaDrawer({ area, town, onClose, onSelectAgent, onSetTask, onSetLeader
         <button className="close" onClick={onClose} aria-label="Close">✕</button>
         <div className="drawer-emoji area-emoji">🏘️</div>
         <h3>{area.name}</h3>
-        <p className="muted">{members.length} neighbouring houses · leader {leader ? leader.name : '—'}{leader && brainReady(leader) ? (isDemo(leader) ? ' 🎭 (demo brain — writes its own reports)' : ' 🤖 (live AI — writes its own reports)') : ''} reports to the Town Hall 🏛️</p>
+        <p className="muted">{members.length === 0 ? 'No houses in this area yet — move one in from a house’s drawer.' : `${members.length} house${members.length === 1 ? '' : 's'}`} · leader {leader ? leader.name : '—'}{leader && brainReady(leader) ? (isDemo(leader) ? ' 🎭 (demo brain — writes its own reports)' : ' 🤖 (live AI — writes its own reports)') : ''} reports to the Town Hall 🏛️</p>
         <label className="rename" style={{ marginTop: 14 }}>
           Area name
           <span>
@@ -204,20 +211,21 @@ function AreaDrawer({ area, town, onClose, onSelectAgent, onSetTask, onSetLeader
         </label>
         <label className="rename" style={{ marginTop: 12 }}>
           Area leader (reports to the Hall)
-          <select className="leader-select" value={area.leaderId || ''} onChange={e => onSetLeader(area.id, e.target.value)}>
-            {members.map(m => <option key={m.id} value={m.id}>{m.name} — {roleOf(m.roleId).name}</option>)}
+          <select className="leader-select" value={area.leaderId || ''} onChange={e => onSetLeader(area.id, e.target.value)} disabled={members.length === 0}>
+            {members.length === 0 && <option value="">No houses yet</option>}
+            {members.map(m => <option key={m.id} value={m.id}>{m.name} — {roleLabel(m)}</option>)}
           </select>
         </label>
         <h4 className="drawer-sub">Houses in this area</h4>
         <div className="area-members column">
           {members.map(m => (
             <button key={m.id} type="button" className="area-member" onClick={() => onSelectAgent(m.id)}>
-              {m.id === area.leaderId ? '👑 ' : ''}<b>{m.name}</b>{m.live ? ' 🤖' : ''} <span>{roleOf(m.roleId).name} · {m.status}{m.currentTask ? ` · ${m.currentTask}` : ''}</span>
+              {m.id === area.leaderId ? '👑 ' : ''}<b>{m.emoji} {m.name}</b>{m.live ? ' 🤖' : ''} <span>{roleLabel(m)} · {m.status}{m.currentTask ? ` · ${m.currentTask}` : ''}</span>
             </button>
           ))}
         </div>
-        <button className="btn" data-report-now style={{ width: '100%', marginTop: 14 }} disabled={reporting && reporting.has(area.id)} onClick={() => onReport(area.id)}>{reporting && reporting.has(area.id) ? `${leader && isDemo(leader) ? '🎭' : '🤖'} Writing live report…` : leader && brainReady(leader) ? (isDemo(leader) ? '🎭 Ask leader to write a demo report' : '🤖 Ask leader to write a live report') : '🏛️ Report to Town Hall now'}</button>
-        {onDeleteArea && <button className="btn ghost small danger" data-delete-area={area.id} style={{ width: '100%', marginTop: 10 }} onClick={() => onDeleteArea(area.id)}>🗑 Delete this area and its {members.length} house{members.length === 1 ? '' : 's'}</button>}
+        <button className="btn" data-report-now style={{ width: '100%', marginTop: 14 }} disabled={!leader || (reporting && reporting.has(area.id))} onClick={() => onReport(area.id)}>{reporting && reporting.has(area.id) ? `${leader && isDemo(leader) ? '🎭' : '🤖'} Writing live report…` : leader && brainReady(leader) ? (isDemo(leader) ? '🎭 Ask leader to write a demo report' : '🤖 Ask leader to write a live report') : '🏛️ Report to Town Hall now'}</button>
+        {onDeleteArea && <button className="btn ghost small danger" data-delete-area={area.id} style={{ width: '100%', marginTop: 10 }} title="The area is removed — its houses move to another area" onClick={() => onDeleteArea(area.id)}>🗑 Delete this area{members.length ? ` (its ${members.length} house${members.length === 1 ? '' : 's'} move to another area)` : ''}</button>}
         {area.note && <p className="muted small" style={{ marginTop: 10 }}>Latest report: “{area.note}”</p>}
         {area.reports?.length > 0 && (
           <>
@@ -403,12 +411,12 @@ function AddAgentModal({ areas, onClose, onAdd }) {
         </label>
         <label>Home area — where their house goes
           <select data-add-area value={areaChoice} onChange={e => setAreaChoice(e.target.value)}>
-            <option value="auto">Auto — join the smallest area (new lane if all are full)</option>
+            <option value="auto">Auto — join the area with the fewest houses</option>
             {(areas || []).map(ar => {
               const n = (ar.memberIds || []).length;
               return <option key={ar.id} value={ar.id}>{ar.name} ({n} house{n === 1 ? '' : 's'})</option>;
             })}
-            <option value="new">➕ New area — start a brand-new lane</option>
+            <option value="new">➕ New area — start a brand-new area</option>
           </select>
         </label>
         <label>Brain
@@ -449,6 +457,5 @@ function AddAgentModal({ areas, onClose, onAdd }) {
     </div>
   );
 }
-
 
 export { Stat, TownMap, AgentDrawer, AreasPanel, AreaDrawer, HallModal, BrainPanel, AddAgentModal };
