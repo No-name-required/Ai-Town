@@ -1,4 +1,4 @@
-import { ROLES, makeAgents, buildAreas } from './data.js';
+import { ROLES, makeAgents, buildAreas, makeCrewAgents, makeCrewArea, crewHomeOf, STARTER_IDS } from './data.js';
 import { normToolRegistry, normGrantMap, normToolLog, normToolPending, normQueue } from './tools.js';
 import { normModelLab, normModelAssignment } from './bench.js';
 import { emptyModelUsage, normModelUsage } from './agent-runtime.js';
@@ -15,6 +15,9 @@ const brainReady = (a) => !!(a && a.live && a.cfg && (a.cfg.provider === 'demo' 
 const isDemo = (a) => !!(a && a.cfg && a.cfg.provider === 'demo');
 const escapeHtmlLite = (s) => String(s ?? '').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const firstName = (name) => String(name || 'Villager').trim().split(/\s+/)[0] || 'Villager';
+// Crew houses show their sub-agent job (“Researcher”, “Editor”, “Poster”);
+// every other agent falls back to its role name.
+const roleLabel = (a) => { const h = crewHomeOf(a); return h ? h.name : roleOf(a?.roleId).name; };
 
 // ── saved-state normalisation ───────────────────────────────────────────────
 // Older saves (or hand-edited/broken ones) must never crash the town. Every
@@ -67,14 +70,17 @@ function normAreas(list, agents) {
       cy: Number.isFinite(ar.cy) ? ar.cy : 46,
     });
   });
-  return out.filter(a => a.memberIds.length > 0);
+  // Empty areas are kept: “Add Area” creates an area before any house moves in.
+  return out;
 }
 
 function freshState() {
-  const agents = makeAgents();
-  const { areas, agentArea } = buildAreas(agents, null);
-  agents.forEach(a => { a.areaId = agentArea[a.id]; });
+  // The dashboard village holds the Side Hustle crew's sub-agent houses
+  // (Researcher, Editor, Poster → three houses in “Side Hustle HQ”).
+  const agents = makeCrewAgents();
+  const areas = [makeCrewArea()];
   return {
+    crewHomes: true,
     day: 1, hour: 9, running: true, sleeping: false, sleepLeft: 0,
     tokenBudget: 100000, tokensLeft: 100000, tokensUsed: 0,
     balance: 0, revenue: 0, spent: 0, adBudget: 100, adSpent: 0, cardLimit: 200,
@@ -112,17 +118,30 @@ function loadState() {
       return { live: false, cfg: null, lastOutput: null, ...a, cfg: cfg ? { ...cfg } : null, live: !!cfg && (cfg.provider === 'demo' || cfg.provider === 'ollama' || !!(cfg.apiKey || '').trim()) ? !!a.live : false };
     });
     if (!s.agents.length) return freshState();
-    // Areas: restore saved ones, otherwise (re)build from current villagers
+    // Old untouched starter village (the 9 role villagers) moves over to the
+    // crew houses once; towns the user customised are left as they are.
+    if (!s.crewHomes && s.agents.every(a => STARTER_IDS.includes(a.id))) {
+      s.agents = makeCrewAgents();
+      s.areas = [makeCrewArea()];
+      s.crewHomes = true;
+    }
+    // Areas: keep every saved area (even empty ones made with “Add Area”);
+    // only build areas when none exist, and tuck any house without an area
+    // into its own area or the first one.
     s.areas = normAreas(s.areas, s.agents);
-    const savedAreas = {};
-    s.areas.forEach(ar => { savedAreas[ar.id] = ar; });
-    const covered = new Set(s.areas.flatMap(ar => ar.memberIds));
-    if (!s.areas.length || s.agents.some(a => !covered.has(a.id))) {
-      const { areas, agentArea } = buildAreas(s.agents, Object.keys(savedAreas).length ? savedAreas : null);
-      // keep any saved areas the builder didn't recreate (e.g. user-renamed ones)
+    if (!s.areas.length) {
+      const { areas, agentArea } = buildAreas(s.agents, null);
       s.areas = areas;
       s.agents = s.agents.map(a => ({ ...a, areaId: agentArea[a.id] || a.areaId }));
     }
+    const covered = new Set(s.areas.flatMap(ar => ar.memberIds));
+    s.agents.forEach(a => {
+      if (covered.has(a.id)) return;
+      const target = s.areas.find(ar => ar.id === a.areaId) || s.areas[0];
+      target.memberIds.push(a.id);
+      if (!target.leaderId) target.leaderId = a.id;
+      covered.add(a.id);
+    });
     // make sure every agent points at an area that actually contains them
     s.agents = s.agents.map(a => {
       const ar = s.areas.find(x => x.memberIds.includes(a.id));
@@ -154,8 +173,30 @@ function loadState() {
   } catch { return freshState(); }
 }
 
-// house positions: cluster by area (2–3 houses on one doorstep), areas spread
-// around the island on a golden-angle spiral
+// house positions: cluster by area (houses on one doorstep), areas spread
+// around the Town Hall on a golden-angle spiral — everything stays inside the
+// grey dotted circle drawn on the map (centre 50,43 · radius 33.5 SVG units).
+export const MAP_CIRCLE = { cx: 50, cy: 43, r: 33.5 };
+const HOUSE_LIMIT = 28.5; // furthest a house anchor may sit from the circle centre
+// screen position of a house anchor (agent y is drawn at y * 0.78 + 8)
+const screenY = (y) => y * 0.78 + 8;
+const agentY = (sy) => (sy - 8) / 0.78;
+function clampToCircle(sx, sy, limit) {
+  const dx = sx - MAP_CIRCLE.cx, dy = sy - MAP_CIRCLE.cy;
+  const d = Math.hypot(dx, dy);
+  if (d <= limit) return [sx, sy];
+  const k = limit / d;
+  return [MAP_CIRCLE.cx + dx * k, MAP_CIRCLE.cy + dy * k];
+}
+// doorstep offsets (screen units) for 1..4+ houses around an area centre
+const DOORSTEP = [[0, 0], [[-4.6, 0], [4.6, 0]], [[0, -3.1], [-4.7, 2.2], [4.7, 2.2]], [[-4.7, -2.6], [4.7, -2.6], [-4.7, 2.6], [4.7, 2.6]]];
+function doorstep(n, mi) {
+  if (n === 1) return DOORSTEP[0];
+  if (n <= 4) return DOORSTEP[n - 1][mi] || [0, 0];
+  const ang = mi * (2 * Math.PI / n) - Math.PI / 2;
+  return [5.6 * Math.cos(ang), 3.4 * Math.sin(ang)];
+}
+
 function layout(agents, areas) {
   const byId = new Map(agents.map(a => [a.id, a]));
   const list = areas && areas.length ? areas : null;
@@ -164,34 +205,55 @@ function layout(agents, areas) {
     const sorted = [...agents].sort((a, b) => order.indexOf(a.roleId) - order.indexOf(b.roleId));
     const n = sorted.length;
     sorted.forEach((a, i) => {
-      const theta = i * 137.508 * Math.PI / 180;
-      const r = 42 * Math.sqrt((i + 0.5) / n);
-      a.x = Math.max(7, Math.min(93, 50 + r * Math.cos(theta) * 0.94));
-      a.y = Math.max(13, Math.min(81, 46 + r * 0.74 * Math.sin(theta)));
+      const theta = (i * 137.508 + 90) * Math.PI / 180;
+      const r = n === 1 ? 19 : 9 + 13 * Math.sqrt((i + 0.5) / n);
+      const [sx, sy] = clampToCircle(MAP_CIRCLE.cx + r * Math.cos(theta), MAP_CIRCLE.cy + r * Math.sin(theta), HOUSE_LIMIT);
+      a.x = sx; a.y = agentY(sy);
     });
     return agents;
   }
   const n = list.length;
   list.forEach((area, ai) => {
-    const theta = ai * 137.508 * Math.PI / 180 + 0.5;
-    // keep every area a clear distance from the Town Hall in the middle
-    const r = 15 + 29 * Math.sqrt((ai + 0.5) / n);
-    const cx = 50 + r * Math.cos(theta) * 0.94;
-    const cy = 46 + r * 0.72 * Math.sin(theta);
-    area.cx = Math.max(12, Math.min(88, cx));
-    area.cy = Math.max(18, Math.min(76, cy));
+    // keep every area clear of the Town Hall at the centre; first area sits below it
+    const theta = (ai * 137.508 + 90) * Math.PI / 180;
+    const r = n === 1 ? 19 : 10 + 12 * Math.sqrt((ai + 0.5) / n);
+    const [acx, acy] = clampToCircle(MAP_CIRCLE.cx + r * Math.cos(theta), MAP_CIRCLE.cy + r * Math.sin(theta), 20.5);
+    area.cx = acx; area.cy = acy;
     // place members tightly around the area centre (doorstep cluster)
     const members = (area.memberIds || []).map(id => byId.get(id)).filter(Boolean);
     members.forEach((a, mi) => {
-      if (members.length === 1) { a.x = area.cx; a.y = area.cy; }
-      else {
-        const ang = mi * (2 * Math.PI / members.length) - Math.PI / 2;
-        a.x = Math.max(6, Math.min(94, area.cx + 4.4 * Math.cos(ang)));
-        a.y = Math.max(12, Math.min(82, area.cy + 3.7 * Math.sin(ang)));
-      }
+      const [dx, dy] = doorstep(members.length, mi);
+      const [sx, sy] = clampToCircle(acx + dx, acy + dy, HOUSE_LIMIT);
+      a.x = sx; a.y = agentY(sy);
     });
   });
+  // houses that sit in no area (shouldn't happen) still go inside the circle
+  agents.forEach(a => {
+    if (Number.isFinite(a.x) && Number.isFinite(a.y) && Math.hypot(a.x - MAP_CIRCLE.cx, screenY(a.y) - MAP_CIRCLE.cy) <= HOUSE_LIMIT + 0.01) return;
+    const [sx, sy] = clampToCircle(Number.isFinite(a.x) ? a.x : MAP_CIRCLE.cx, Number.isFinite(a.y) ? screenY(a.y) : MAP_CIRCLE.cy, HOUSE_LIMIT);
+    a.x = sx; a.y = agentY(sy);
+  });
   return agents;
+}
+
+// Re-run layout on a town copy (areas + agents) — returns a new town object.
+function relayout(t) {
+  const areas = (t.areas || []).map(ar => ({ ...ar, memberIds: [...(ar.memberIds || [])], reports: [...(ar.reports || [])] }));
+  const copies = (t.agents || []).map(a => ({ ...a }));
+  const laid = layout(copies, areas);
+  const byId = new Map(laid.map(a => [a.id, a]));
+  return { ...t, areas, agents: (t.agents || []).map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y } : a; }) };
+}
+
+// “Add Area” — a brand-new empty area laid out inside the circle, ready to be
+// named, given a task, and filled with houses.
+function addArea(t, name) {
+  const id = `area-${Date.now()}`;
+  const area = {
+    id, name: String(name || '').trim().slice(0, 32) || 'New Area', task: '',
+    memberIds: [], leaderId: null, note: '', reports: [], lastReportAt: null, cx: 50, cy: 43,
+  };
+  return { town: relayout({ ...t, areas: [...(t.areas || []), area] }), areaId: id };
 }
 
 // Add a newly created villager to the town. Their `areaId` picks where they
@@ -209,7 +271,7 @@ function placeNewAgent(t, agent) {
   if (want === 'new') { target = newArea(); areas.push(target); }
   else if (want && want !== 'auto') target = areas.find(ar => ar.id === want) || null;
   if (!target) {
-    target = areas.filter(ar => ar.memberIds.length < 3).sort((x, y) => x.memberIds.length - y.memberIds.length)[0];
+    target = [...areas].sort((x, y) => x.memberIds.length - y.memberIds.length)[0];
     if (!target) { target = newArea(); areas.push(target); }
   }
   target.memberIds.push(agent.id);
@@ -218,9 +280,9 @@ function placeNewAgent(t, agent) {
   const laid = layout(withAgent.map(a => ({ ...a })), areas);
   const byId = new Map(laid.map(a => [a.id, a]));
   const agents = withAgent.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y } : a; });
-  const text = `🏡 <b>${escapeHtmlLite(agent.name)}</b> moved into ${roleOf(agent.roleId).name} · ${escapeHtmlLite(target.name)}${agent.live ? ' — powered by a live AI model 🤖' : ' (simulated villager — connect a model anytime from their house)'}.`;
+  const text = `🏡 <b>${escapeHtmlLite(agent.name)}</b> moved into ${escapeHtmlLite(roleLabel(agent))} · ${escapeHtmlLite(target.name)}${agent.live ? ' — powered by a live AI model 🤖' : ''}.`;
   const feed = [{ id: Date.now() + Math.random(), t: `Day ${t.day} · ${t.hour}:00`, text, kind: 'live' }, ...(t.feed || [])];
   return { ...t, agents, areas, feed: feed.slice(0, 60) };
 }
 
-export { LS_KEY, rand, pick, roleOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, placeNewAgent };
+export { LS_KEY, rand, pick, roleOf, roleLabel, crewHomeOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, relayout, addArea, placeNewAgent };
