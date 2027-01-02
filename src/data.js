@@ -54,6 +54,40 @@ export function makeAgents(counts = STARTER_ROLE_COUNTS) {
   return agents; // starter: 3 creators + 3 writers + 3 merch = 9 villagers → 3 areas of 3; FULL_ROLE_COUNTS: 32
 }
 
+// ── Side Hustle crew houses ─────────────────────────────────────────────────
+// The dashboard village is the Side Hustle crew's home: one house per sub-agent
+// (three sub-agents → three houses). The Manager works from the Town Hall.
+export const CREW_HOMES = [
+  { id: 'researcher', name: 'Researcher', emoji: '🔎', roleId: 'research', roof: '#ff8fab', wall: '#fff0f4', duty: 'Finds Creative-Commons Qur’an recitation videos on YouTube' },
+  { id: 'editor',     name: 'Editor',     emoji: '✂️', roleId: 'creator',  roof: '#5aa9e6', wall: '#eaf6ff', duty: 'Cuts a 30–60 s vertical 9:16 clip from the chosen video' },
+  { id: 'poster',     name: 'Poster',     emoji: '📤', roleId: 'ads',      roof: '#ff9f45', wall: '#fff4e8', duty: 'Schedules the clip on TikTok, Instagram and Pinterest via Buffer' },
+];
+export const CREW_MANAGER = { id: 'manager', name: 'Manager', emoji: '🧭', duty: 'Runs the queue and decides what happens next — works from the Town Hall' };
+export const CREW_AREA = { id: 'area-crew', name: 'Side Hustle HQ', task: 'Research, clip and post Qur’an recitation videos' };
+// The old 3-role starter village (9 villagers) — used only to recognise an
+// untouched old save so it can move over to the crew houses.
+export const STARTER_IDS = ['creator-0', 'creator-1', 'creator-2', 'writer-0', 'writer-1', 'writer-2', 'merch-0', 'merch-1', 'merch-2'];
+
+export function makeCrewAgents() {
+  return CREW_HOMES.map((h, i) => ({
+    id: `crew-${h.id}`, name: h.name, roleId: h.roleId, crewId: h.id, emoji: h.emoji,
+    status: 'idle', currentTask: null,
+    posts: 0, views: 0, tokens: 0, earned: 0,
+    mood: 70 + i * 5, live: false, cfg: null, lastOutput: null,
+    x: 50, y: 46, areaId: CREW_AREA.id,
+  }));
+}
+export function makeCrewArea() {
+  return {
+    id: CREW_AREA.id, name: CREW_AREA.name, task: CREW_AREA.task,
+    memberIds: CREW_HOMES.map(h => `crew-${h.id}`), leaderId: 'crew-researcher',
+    note: '', reports: [], lastReportAt: null, cx: 50, cy: 46,
+  };
+}
+export function crewHomeOf(agent) {
+  return (agent && agent.crewId && CREW_HOMES.find(h => h.id === agent.crewId)) || null;
+}
+
 export const TOPICS = [
   { t: '“POV: your plant judges you”', tag: 'plants' },
   { t: 'Tiny desk makeover in 60 seconds', tag: 'diy' },
