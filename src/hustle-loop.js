@@ -58,20 +58,22 @@ export async function stepHustle(state, io = {}, now = new Date()) {
   const done = (extra) => ({ state: s, action: type, itemId, ok: true, ...extra });
   const stop = (error, extra = {}) => ({ state: s, action: type, itemId, ok: false, done: true, error, ...extra });
 
-  // ── Researcher: search YouTube and pick the first valid Creative-Commons video
+  // ── Researcher: ask for the next kind (video / audio / oncam / haram) and pick the
+  //    first valid candidate from that source that has not been used yet.
   if (type === 'research') {
+    const kind = H.nextKind(s);
     const started = H.startResearch(s, itemId, now);
     s = started.state;
     if (!started.ok) return stop(started.error);
-    const res = await call(io.search, 'search', { query: s.query });
-    if (!res.ok) {
-      const f = H.failResearch(s, itemId, res.error || res.message || 'The YouTube search failed.', now);
-      return { state: f.state, action: type, itemId, ok: false, error: f.error, retry: !f.exhausted };
-    }
     const item = H.findItem(s, itemId);
     const seen = [...(s.seenVideoIds || []), ...s.items.filter((x) => x.id !== item.id && x.candidate).map((x) => x.candidate.videoId)];
+    const res = await call(io.search, 'search', { kind, exclude: seen.slice(-200), query: s.query });
+    if (!res.ok) {
+      const f = H.failResearch(s, itemId, res.error || res.message || 'The source search failed.', now);
+      return { state: f.state, action: type, itemId, ok: false, error: f.error, retry: !f.exhausted };
+    }
     const candidates = Array.isArray(res.candidates) ? res.candidates : [];
-    let picked = null, reason = 'No Creative-Commons videos matched the search.';
+    let picked = null, reason = `No matching recording was found: ${H.KIND_LABEL[kind] || H.KIND_LABEL.video}.`;
     for (const c of candidates) {
       const chk = H.checkCandidate(c, seen);
       if (chk.ok) { picked = c; break; }
@@ -100,7 +102,23 @@ export async function stepHustle(state, io = {}, now = new Date()) {
     const started = H.startEdit(s, itemId, cut, now);
     s = started.state;
     if (!started.ok) return stop(started.error);
-    const res = await call(io.clip, 'clip', { videoId: started.edit.videoId, startSec: started.edit.startSec, durationSec: started.edit.durationSec });
+    // Dispatch by source: YouTube keeps its optional clip.youtube tool; quran-karim.org
+    // videos go to clip.video, haramain.info audio to clip.audio (gradient + factual
+    // caption lines), Dailymotion to clip.dailymotion and Aloula to clip.aloula (the
+    // Aloula window always starts at its segment boundary, so startSec is 0 there).
+    const cand = item?.candidate || {};
+    const source = cand.source || 'youtube';
+    const pathArgs = { source, mediaPath: cand.mediaPath, startSec: source === 'aloula' ? 0 : started.edit.startSec, durationSec: started.edit.durationSec };
+    const clipArgs = source === 'qurankarim'
+      ? { ...pathArgs, kind: 'video' }
+      : source === 'haramain'
+        ? { ...pathArgs, kind: 'audio', lines: H.audioLines(cand) }
+        : source === 'dailymotion'
+          ? { ...pathArgs, kind: 'oncam' }
+          : source === 'aloula'
+            ? { ...pathArgs, kind: 'haram' }
+            : { source: 'youtube', videoId: started.edit.videoId, startSec: started.edit.startSec, durationSec: started.edit.durationSec };
+    const res = await call(io.clip, 'clip', clipArgs);
     if (!res.ok || !res.clip) {
       const f = H.failEdit(s, itemId, res.error || res.message || 'The clip job failed.', now);
       return { state: f.state, action: type, itemId, ok: false, error: f.error, retry: !f.exhausted };
@@ -130,7 +148,7 @@ export async function stepHustle(state, io = {}, now = new Date()) {
     const set = H.setCaption(s, itemId, draft.caption, now);
     s = set.state;
     if (!set.ok) return stop(set.error);
-    return { state: s, action: type, itemId, ok: true, note: `Caption drafted (${draft.caption.reference}).` };
+    return { state: s, action: type, itemId, ok: true, note: `Caption drafted (${draft.caption.reference || 'factual audio caption'}).` };
   }
 
   // ── Manager: everything passed → ask the user for their one approval
