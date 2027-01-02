@@ -27,6 +27,7 @@
 //     pending calls, drafts and usage record it produced; applyRuntimeChanges()
 //     merges them into the latest town without clobbering simulation ticks.
 
+import { realStamp } from './store.js';
 import { checkToolCall, executeToolCall, makeLogEntry, appendToolLog, addPendingCall, appendDraft, getTool as getRegistryTool } from './tools.js';
 import { extractMessage, extractUsage, normModelAssignment, MOCK_TOOL_NAME, MOCK_TOOL_DEF, mockToolResult } from './bench.js';
 
@@ -419,7 +420,7 @@ export async function runAgentTask(opts = {}) {
       else if (c.rawArgs && typeof c.rawArgs === 'object') args = c.rawArgs;
       if (!args || typeof args !== 'object' || Array.isArray(args)) { args = {}; badJson = true; }
 
-      const stamp = `Day ${town?.day ?? 1} · ${town?.hour ?? 9}:00`;
+      const stamp = realStamp();
       const tc = { toolId, modelName: c.name, args, decision: 'deny', status: 'denied', code: null, error: null, ms: null, resultPreview: '' };
       const baseLog = { agentId: agent.id, agentName: agent.name, toolId, toolName: toolId, runtime: 'browser-js', args, stamp };
       const toolMsg = (obj) => ({ role: 'tool', tool_call_id: c.id, content: JSON.stringify(obj).slice(0, 4000) });
