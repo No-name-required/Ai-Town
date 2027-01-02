@@ -378,7 +378,12 @@ const RUNNER_INFO = { httpAllowConfigured: true, httpHosts: 1, mcpServers: 0 };
 let baseTown = null; let runnerAgentId = '';
 {
   baseTown = store.freshState();
-  check('starter village is the crew: 3 sub-agent houses (Researcher, Editor, Poster) in Side Hustle HQ', baseTown.agents.length === 3 && baseTown.areas.length === 1 && baseTown.areas[0].memberIds.length === 3 && baseTown.agents.map((a) => a.crewId).join(',') === 'researcher,editor,poster', `${baseTown.agents.length} houses · ${baseTown.areas.map((a) => `${a.name}:${a.memberIds.length}`).join('/')}`);
+  check('starter village is the crew: 4 houses (bigger Manager + Researcher, Editor, Poster) in Side Hustle HQ', baseTown.agents.length === 4 && baseTown.areas.length === 1 && baseTown.areas[0].memberIds.length === 4 && baseTown.areas[0].memberIds.join(',') === 'crew-manager,crew-researcher,crew-editor,crew-poster' && baseTown.areas[0].leaderId === 'crew-manager' && baseTown.agents.filter((a) => store.crewHomeOf(a)?.big).length === 1 && store.crewHomeOf(baseTown.agents.find((a) => a.id === 'crew-manager')).big === true, `${baseTown.agents.length} houses · ${baseTown.areas.map((a) => `${a.name}:${a.memberIds.length}`).join('/')}`);
+  // 4 houses in one area: anchors far enough apart that the bigger Manager house does not overlap the others
+  { const laid = store.relayout(baseTown); const [mgr, ...subs] = laid.agents; const AX = (a) => [a.x, a.y * 0.78 + 8];
+    const gaps = subs.map((b) => { const [ax, ay] = AX(mgr), [bx, by] = AX(b); return Math.hypot(ax - bx, ay - by); });
+    const subGaps = subs.flatMap((b, i) => subs.slice(i + 1).map((c) => { const [ax, ay] = AX(b), [bx, by] = AX(c); return Math.hypot(ax - bx, ay - by); }));
+    check('crew houses are spaced apart (bigger Manager house clear of the sub-agent houses)', gaps.every((g) => g >= 6.2) && subGaps.every((g) => g >= 5), `manager gaps ${gaps.map((g) => g.toFixed(1)).join('/')} · sub gaps ${subGaps.map((g) => g.toFixed(1)).join('/')}`); }
   runnerAgentId = baseTown.agents[0].id;
   const withRunner = tools.setRunnerTools(baseTown, [HTTP_MANIFEST, { ...HTTP_MANIFEST, id: 'py.tool', runtime: 'runner-python' }, { ...HTTP_MANIFEST, id: 'ffmpeg.tool', runtime: 'runner-ffmpeg' }, { ...HTTP_MANIFEST, id: 'zz.tool', runtime: 'shell' }, { ...HTTP_MANIFEST, id: 'Bad Id' }], RUNNER_INFO);
   const list = tools.listTools(withRunner);
@@ -556,12 +561,17 @@ group('11. Saved village data preserved');
   const loaded = store.loadState();
   check('saved 32-villager town (12 areas, name, balance, day) reopens untouched', loaded.agents.length === 32 && loaded.areas.length === 12 && loaded.townName === 'My Old Town' && loaded.balance === 123 && loaded.day === 7 && loaded.toolLog.length === 1, `${loaded.agents.length} agents · ${loaded.areas.length} areas · ${loaded.townName}`);
   check('persisted runner catalog is stripped on load and re-fetched fresh', Array.isArray(loaded.toolRegistry.runner) && loaded.toolRegistry.runner.length === 0 && loaded.toolRegistry.runnerInfo === null, `runner=${loaded.toolRegistry.runner?.length} info=${JSON.stringify(loaded.toolRegistry.runnerInfo)}`);
-  check('no saved town → fresh 3-house crew starter', (mem.clear(), store.loadState().agents.length === 3 && store.loadState().areas.length === 1), 'fresh');
-  // the old untouched 9-villager starter moves over to the 3 crew houses once
+  check('no saved town → fresh 4-house crew starter', (mem.clear(), store.loadState().agents.length === 4 && store.loadState().areas.length === 1), 'fresh');
+  // a save from the 3-house crew starter (before the Manager's house existed) gains the Manager house once
+  const threeHouse = { ...store.freshState(), crewManagerHome: undefined, agents: store.freshState().agents.filter((a) => a.id !== 'crew-manager'), areas: [{ ...store.freshState().areas[0], memberIds: ['crew-researcher', 'crew-editor', 'crew-poster'], leaderId: 'crew-researcher' }] };
+  mem.set(store.LS_KEY, JSON.stringify(threeHouse));
+  const upgraded = store.loadState();
+  check('3-house crew save gets the bigger Manager house once (as area leader)', upgraded.agents.length === 4 && upgraded.agents[0].id === 'crew-manager' && upgraded.areas[0].memberIds[0] === 'crew-manager' && upgraded.areas[0].leaderId === 'crew-manager', `${upgraded.agents.map((a) => a.id).join(',')} · leader ${upgraded.areas[0].leaderId}`);
+  // the old untouched 9-villager starter moves over to the crew houses once
   const legacyAgents = ['creator-0', 'creator-1', 'creator-2', 'writer-0', 'writer-1', 'writer-2', 'merch-0', 'merch-1', 'merch-2'].map((id) => ({ id, name: id, roleId: id.split('-')[0], areaId: null }));
   mem.set(store.LS_KEY, JSON.stringify({ ...saved, crewHomes: undefined, agents: legacyAgents, areas: [], townName: 'Old Starter' }));
   const migrated = store.loadState();
-  check('old 8–9 house starter save is replaced by the 3 crew houses (rest of town kept)', migrated.agents.length === 3 && migrated.agents.every((a) => a.crewId) && migrated.areas.length === 1 && migrated.areas[0].name === 'Side Hustle HQ' && migrated.townName === 'Old Starter' && migrated.balance === 123, `${migrated.agents.length} houses · ${migrated.areas.map((a) => a.name).join(',')}`);
+  check('old 8–9 house starter save is replaced by the 4 crew houses (rest of town kept)', migrated.agents.length === 4 && migrated.agents.every((a) => a.crewId) && migrated.areas.length === 1 && migrated.areas[0].name === 'Side Hustle HQ' && migrated.townName === 'Old Starter' && migrated.balance === 123, `${migrated.agents.length} houses · ${migrated.areas.map((a) => a.name).join(',')}`);
   // a customised old save (user-added house) is left alone
   mem.set(store.LS_KEY, JSON.stringify({ ...saved, crewHomes: undefined, agents: [...legacyAgents.slice(0, 8), { id: 'mine-1', name: 'Mine', roleId: 'creator' }], areas: [] }));
   check('customised old save with a user-added house is not force-migrated', store.loadState().agents.length === 9 && store.loadState().agents.some((a) => a.id === 'mine-1'), `${store.loadState().agents.length} houses`);
