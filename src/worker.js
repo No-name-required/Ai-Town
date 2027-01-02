@@ -21,6 +21,7 @@ import {
   listBufferScheduledPosts, createBufferPost, uploadBufferAsset, SCHEDULED_CAP,
 } from './buffer.js';
 import { YoutubeError, youtubeConfigured, searchReusableRecitations } from './youtube.js';
+import { SourcesError, searchSource, SOURCES } from './sources.js';
 
 const PROVIDERS = {
   openrouter: {
@@ -370,8 +371,51 @@ async function handleYoutube(request, env, url) {
   return fail(404, 'not_found', 'Unknown YouTube route.');
 }
 
+// ── Side Hustle sources (Researcher): quran-karim.org video + haramain.info audio ──
+// Both are public pages fetched server-side; no key or cookie is involved.
+const SOURCE_BODY_BYTES = 12 * 1024;
+const sourceCalls = [];
+function sourceRateOk() {
+  const now = Date.now();
+  while (sourceCalls.length && now - sourceCalls[0] > 60000) sourceCalls.shift();
+  if (sourceCalls.length >= 20) return { ok: false, retryAfter: Math.max(1, Math.ceil((60000 - (now - sourceCalls[0])) / 1000)) };
+  sourceCalls.push(now);
+  return { ok: true };
+}
+function sourceFail(err) {
+  if (err instanceof SourcesError) return json({ ok: false, error: err.code, message: err.message }, err.status || 502);
+  return fail(502, 'source_error', `The source lookup failed. (${String(err?.message || err).slice(0, 160)})`);
+}
+async function handleSources(request, env, url) {
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+  if (path === '/api/sources/status') {
+    if (method !== 'GET') return fail(405, 'method_not_allowed', 'Use GET.');
+    return json({ ok: true, configured: true, sources: SOURCES, kinds: ['mix', 'video', 'audio', 'oncam', 'haram'] });
+  }
+  if (path === '/api/sources/search') {
+    if (method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.');
+    const origin = request.headers.get('Origin');
+    if (origin && origin !== url.origin) return fail(403, 'forbidden_origin', 'Cross-origin requests are not allowed.');
+    const { body, error } = await readJsonBody(request, SOURCE_BODY_BYTES);
+    if (error) return error;
+    const kind = ['audio', 'video', 'oncam', 'haram'].includes(body.kind) ? body.kind : body.kind === 'auto' || body.kind === undefined ? 'video' : null;
+    if (!kind) return fail(400, 'bad_kind', 'kind must be one of "video", "audio", "oncam" or "haram".');
+    const exclude = (Array.isArray(body.exclude) ? body.exclude : []).filter((x) => typeof x === 'string' && x.length <= 96).slice(-200);
+    const limit = Math.max(1, Math.min(12, Math.floor(Number(body.limit) || 6)));
+    const lim = sourceRateOk();
+    if (!lim.ok) return json({ ok: false, error: 'rate_limited', message: 'Too many source searches — wait a moment.' }, 429, { 'Retry-After': String(lim.retryAfter) });
+    try {
+      const r = await searchSource(kind, { exclude, limit });
+      return json({ ok: true, kind: r.kind, source: r.source, candidates: r.candidates });
+    } catch (err) { return sourceFail(err); }
+  }
+  return fail(404, 'not_found', 'Unknown sources route.');
+}
+
 async function handleApi(request, env, url) {
   const path = url.pathname;
+  if (path.startsWith('/api/sources/')) return handleSources(request, env, url);
   if (path.startsWith('/api/buffer/')) return handleBuffer(request, env, url);
   if (path.startsWith('/api/youtube/')) return handleYoutube(request, env, url);
   const method = request.method.toUpperCase();
