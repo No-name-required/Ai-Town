@@ -15,6 +15,15 @@ const S = {
   input: { borderRadius: 10, border: '2px solid var(--line)', padding: '6px 10px', fontFamily: 'inherit' },
 };
 const AUTO_EVERY_MS = 20000;
+const MIX_LABEL = { mix: 'all sources rotating', video: 'surah video only', audio: 'prayer audio only', oncam: 'Qari on camera only', haram: 'live Haram only' };
+const NEXT_LABEL = { video: '🎬 surah video', audio: '🎧 prayer audio', oncam: '📹 Qari on camera', haram: '🕋 live Haram clip' };
+const CANDIDATE_KIND = {
+  audio: (c) => `🎧 Audio · haramain.info${c.prayer ? ` · ${c.prayer}` : ''}${c.passage ? ` · ${c.passage}` : ''}`,
+  oncam: () => '📹 Qari on camera · Dailymotion',
+  haram: () => '🕋 Live Masjid al-Haram · Aloula (Qur’an TV)',
+  video: (c) => (c.source === 'qurankarim' ? '🎬 Video · quran-karim.org (verses shown)' : '🎬 YouTube'),
+};
+const CANDIDATE_LICENCE = { qurankarim: 'surah video (user-sourced)', haramain: 'audio recording (user-sourced)', dailymotion: 'on-camera video (user-sourced)', aloula: 'live broadcast footage (user-sourced)' };
 
 function StagePill({ stage }) {
   const tone = stage === 'posted' ? '#1f7a3d' : stage === 'failed' || stage === 'rejected' ? '#a33' : stage === 'awaiting_approval' ? '#8a6d1f' : 'var(--ink)';
@@ -22,6 +31,9 @@ function StagePill({ stage }) {
 }
 
 function CaptionEditor({ item, onSave, disabled }) {
+  const kind = item?.candidate?.kind || 'video';
+  const factual = kind !== 'video';
+  const requireReference = !factual;
   const [reference, setReference] = useState(item.caption?.reference || '');
   const [text, setText] = useState(item.caption?.text || '');
   const [note, setNote] = useState('');
@@ -30,10 +42,12 @@ function CaptionEditor({ item, onSave, disabled }) {
     const r = onSave({ text, reference, translation: '', translationSource: '', hashtags });
     setNote(r.ok ? 'Caption saved — send for approval again.' : `⚠️ ${r.error}`);
   };
-  const chk = H.checkCaption({ text, reference, translation: '', translationSource: '', hashtags: (text.match(/#[A-Za-z0-9_]+/g) || []).join(' ') });
+  const chk = H.checkCaption({ text, reference, translation: '', translationSource: '', hashtags: (text.match(/#[A-Za-z0-9_]+/g) || []).join(' ') }, { requireReference });
   return (
     <div style={{ marginTop: 8 }}>
-      <label style={S.muted}>Reference (must match the real surah/ayah, e.g. “Ar-Rahman 55:1–13”)
+      <label style={S.muted}>{factual
+        ? 'Reference (optional — only when the source itself states a single passage, e.g. “Al-Anfal 8:20–34”)'
+        : 'Reference (must match the real surah/ayah, e.g. “Ar-Rahman 55:1–13”)'}
         <input style={{ ...S.input, width: '100%', marginTop: 4 }} value={reference} onChange={(e) => setReference(e.target.value)} disabled={disabled} />
       </label>
       <label style={{ ...S.muted, display: 'block', marginTop: 6 }}>Caption (no Arabic script, max {H.CAPTION_MAX} characters, max 5 hashtags)
@@ -54,7 +68,7 @@ export function HustleModal({ onClose }) {
   const [auto, setAuto] = useState(true);
   const [title, setTitle] = useState('');
   const [channels, setChannels] = useState([]);
-  const [services, setServices] = useState({ youtube: null, buffer: null, error: null });
+  const [services, setServices] = useState({ sources: null, buffer: null, error: null });
   const stateRef = useRef(state);
   const busyRef = useRef(false);
 
@@ -129,7 +143,7 @@ export function HustleModal({ onClose }) {
     apply(r.state); setMsg('Rejected — this clip will not be posted.');
   };
   const remake = async (item) => {
-    if (!window.confirm('Make this clip again from the source video? Nothing has been posted yet.')) return;
+    if (!window.confirm('Make this clip again from the source recording? Nothing has been posted yet.')) return;
     await deleteClipBytes(item.id);
     const r = H.reopenForEdit(stateRef.current, item.id);
     if (!r.ok) { setMsg(`⚠️ ${r.error}`); return; }
@@ -144,6 +158,10 @@ export function HustleModal({ onClose }) {
     const r = H.setCaption(stateRef.current, item.id, caption);
     if (r.ok) apply(r.state);
     return r;
+  };
+  const setMix = (mix) => {
+    const r = H.setMix(stateRef.current, mix);
+    if (r.ok) { apply(r.state); setMsg(`Content mix: ${MIX_LABEL[mix] || mix}.`); }
   };
   const resetAll = () => {
     if (!window.confirm('Clear the whole Side Hustle crew (queue, channels, history)? The village is not affected.')) return;
@@ -164,10 +182,10 @@ export function HustleModal({ onClose }) {
       <section className="modal tool-modal" onClick={(e) => e.stopPropagation()} aria-label="Side Hustle crew" style={{ maxHeight: '92vh', overflowY: 'auto' }}>
         <button type="button" className="close" onClick={onClose} aria-label="Close">✕</button>
         <h3>🤖 Side Hustle crew <span className="muted small">· Qur’an recitation clips → TikTok · Instagram · Pinterest</span></h3>
-        <p className="muted small">A separate crew from the village: a Manager runs the queue and three sub-agents do the work — Researcher (YouTube Creative-Commons search), Editor (download + 30–60 s 9:16 clip on the runner) and Poster (Buffer upload + scheduling). Code does the rules; you approve every clip once before it is scheduled. No Arabic text is ever written and no reference, reciter or translation is invented.</p>
+        <p className="muted small">A separate crew from the village: a Manager runs the queue and three sub-agents do the work — Researcher (surah videos from quran-karim.org, prayer audio from haramain.info, reviewed on-camera Qari videos from Dailymotion and live Masjid al-Haram windows from Aloula / Qur’an TV, mixed so the feed varies), Editor (download + 30–60 s 9:16 clip on the runner: video with the Qari’s recitation, audio on a gradient with the factual caption, or a cut of the on-camera / live video) and Poster (Buffer upload + scheduling). Code does the rules; you approve every clip once before it is scheduled. No Arabic text is ever written and no reference, reciter or translation is invented — captions come only from the source page’s own metadata.</p>
 
         <div style={S.row}>
-          <span style={{ ...S.muted, color: services.youtube === false ? '#a33' : undefined }}>YouTube key: {services.youtube === null ? 'checking…' : services.youtube ? 'configured ✓' : 'not configured ✗'}</span>
+          <span style={{ ...S.muted, color: services.sources === false ? '#a33' : undefined }}>Sources (quran-karim.org · haramain.info · Dailymotion · Aloula): {services.sources === null ? 'checking…' : services.sources ? 'ready ✓' : 'not reachable ✗'}</span>
           <span style={{ ...S.muted, color: services.buffer === false ? '#a33' : undefined }}>Buffer: {services.buffer === null ? 'checking…' : services.buffer ? 'configured ✓' : 'not configured ✗'}</span>
           <span style={S.muted}>Schedule mode: Buffer queue (next free slot) · when all {H.SCHEDULED_CAP} slots are full, checks Buffer once every 24 h and fills the next free slot</span>
         </div>
@@ -193,6 +211,13 @@ export function HustleModal({ onClose }) {
             <button type="button" className="btn gold" onClick={() => runOnce()} disabled={busy}>{busy ? 'Working…' : 'Run next step'}</button>
             <label className="check"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> Run automatically while this window is open (every 20 s)</label>
             <button type="button" className="btn ghost small" onClick={resetAll} disabled={busy}>Clear crew</button>
+          </div>
+          <div style={{ ...S.row, marginTop: 8 }}>
+            <span style={S.muted}>Content mix:</span>
+            {[['mix', '🔁 Mix (all sources rotating)'], ['video', '🎬 Video only (quran-karim.org)'], ['audio', '🎧 Audio only (haramain.info)'], ['oncam', '📹 Qari on camera (Dailymotion)'], ['haram', '🕋 Live Haram (Aloula)']].map(([m, label]) => (
+              <button key={m} type="button" className={`btn small${(state.mix || 'mix') === m ? ' gold' : ' ghost'}`} onClick={() => setMix(m)} disabled={busy}>{label}</button>
+            ))}
+            <span style={S.muted}>Next up: {NEXT_LABEL[H.nextKind(state)] || NEXT_LABEL.video}</span>
           </div>
           {msg && <p className="muted small">ℹ️ {msg}</p>}
           <div style={{ ...S.row, marginTop: 8 }}>
@@ -242,7 +267,7 @@ export function HustleModal({ onClose }) {
 
         <div style={S.section}>
           <b>🗂️ Queue ({items.length})</b>
-          {!items.length && <p className="muted small">No tasks yet. Add a clip task, then press “Run next step”. The Researcher searches YouTube for Creative-Commons recitations, the Editor makes the clip, a caption is drafted from the video’s own title, and it waits for your approval.</p>}
+          {!items.length && <p className="muted small">No tasks yet. Add a clip task, then press “Run next step”. The Researcher picks the next recording — surah video (quran-karim.org), prayer audio (haramain.info), Qari on camera (Dailymotion) or live Haram (Aloula), rotating for a mixed feed — the Editor makes the clip, a caption is drafted from the source page’s own metadata, and it waits for your approval.</p>}
           {items.map((item) => {
             const chk = H.clipChecks(item);
             const editableCaption = item.stage === 'clip_ready' || item.stage === 'awaiting_approval';
@@ -256,8 +281,9 @@ export function HustleModal({ onClose }) {
                 </div>
                 {item.candidate && (
                   <div style={S.muted}>
-                    {item.candidate.channelTitle} · {item.candidate.durationSec}s · Creative Commons ✓ ·{' '}
-                    <a href={item.candidate.url} target="_blank" rel="noreferrer noopener">watch on YouTube ↗</a>
+                    {(CANDIDATE_KIND[item.candidate.kind] || CANDIDATE_KIND.video)(item.candidate)} · {item.candidate.reciter || item.candidate.channelTitle || (item.candidate.kind === 'haram' ? 'Qur’an TV · Makkah' : '')} · {Math.round(item.candidate.durationSec)}s ·{' '}
+                    {item.candidate.license === 'creativeCommon' ? 'Creative Commons ✓' : CANDIDATE_LICENCE[item.candidate.source] || 'source recording (user-sourced)'} ·{' '}
+                    <a href={item.candidate.url} target="_blank" rel="noreferrer noopener">{item.candidate.source === 'youtube' || !item.candidate.source ? 'watch on YouTube ↗' : item.candidate.kind === 'haram' ? 'Aloula ↗' : 'source page ↗'}</a>
                   </div>
                 )}
                 {item.clip && !item.clip.base64 && (
