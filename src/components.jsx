@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ROLES, CREW_HOMES, CREW_MANAGER, fmt, money } from './data.js';
+import { ROLES, CREW_HOMES, fmt, money } from './data.js';
 import { PROVIDERS, ROLE_PERSONAS, askAgent } from './brain.js';
 import { roleOf, roleLabel, crewHomeOf, brainReady, isDemo, firstName, MAP_CIRCLE } from './store.js';
 import { AgentToolsPanel } from './tools-ui.jsx';
@@ -25,11 +25,14 @@ function TownMap({ town, selectedId, selectedAreaId, onSelect, onSelectArea, onO
       {areas.map(ar => {
         if (ar.cx == null) return null;
         const sel = selectedAreaId === ar.id;
+        // areas with 4+ houses (e.g. the crew HQ, which holds the bigger Manager house) get a wider ring
+        const nHouses = (ar.memberIds || []).length;
+        const erx = nHouses >= 4 ? 9 : 7.8, ery = nHouses >= 4 ? 9.6 : 6.5, etop = nHouses >= 4 ? 3 : 1;
         return (
           <g key={'area' + ar.id} className="area-cluster" onClick={() => onSelectArea && onSelectArea(sel ? null : ar.id)} style={{ cursor: 'pointer' }}>
-            <ellipse cx={ar.cx} cy={ar.cy - 1} rx="7.8" ry="6.5" fill={sel ? 'rgba(255,214,10,.28)' : 'rgba(255,255,255,.18)'} stroke={sel ? '#fff' : 'rgba(255,255,255,.85)'} strokeWidth="0.45" strokeDasharray={sel ? 'none' : '1.6 1.1'} />
-            <text x={ar.cx} y={ar.cy - 8.5} fontSize="1.6" textAnchor="middle" fontWeight="900" fill="#0e3319" stroke="#eaffea" strokeWidth="0.3" paintOrder="stroke">{ar.name}</text>
-            {(ar.memberIds || []).length === 0 && <text x={ar.cx} y={ar.cy - 0.4} fontSize="1.4" textAnchor="middle" fontWeight="800" fill="#29502f" stroke="#eaffea" strokeWidth="0.25" paintOrder="stroke">empty area</text>}
+            <ellipse cx={ar.cx} cy={ar.cy - etop} rx={erx} ry={ery} fill={sel ? 'rgba(255,214,10,.28)' : 'rgba(255,255,255,.18)'} stroke={sel ? '#fff' : 'rgba(255,255,255,.85)'} strokeWidth="0.45" strokeDasharray={sel ? 'none' : '1.6 1.1'} />
+            <text x={ar.cx} y={ar.cy - etop - ery - 1} fontSize="1.6" textAnchor="middle" fontWeight="900" fill="#0e3319" stroke="#eaffea" strokeWidth="0.3" paintOrder="stroke">{ar.name}</text>
+            {nHouses === 0 && <text x={ar.cx} y={ar.cy - 0.4} fontSize="1.4" textAnchor="middle" fontWeight="800" fill="#29502f" stroke="#eaffea" strokeWidth="0.25" paintOrder="stroke">empty area</text>}
           </g>
         );
       })}
@@ -37,13 +40,13 @@ function TownMap({ town, selectedId, selectedAreaId, onSelect, onSelectArea, onO
       {town.agents.map(a => <line key={'p' + a.id} x1="50" y1="42" x2={a.x} y2={a.y * 0.78 + 8} stroke="#e8d8a8" strokeWidth="1.1" opacity="0.7" />)}
       {/* centre hall — Town Hall */}
       <g transform="translate(46.2,36)" className="town-hall" onClick={() => onOpenHall && onOpenHall()} style={{ cursor: 'pointer' }}>
-        <title>Town Hall — the Manager works here · click to see area reports</title>
+        <title>Town Hall — the Manager reports here · click to see area reports</title>
         <rect x="0" y="2.2" width="7.6" height="4.6" rx="0.6" fill="#fffaf0" stroke="#8a6d3b" strokeWidth="0.25" />
         <path d="M-0.6 2.4 L3.8 -1 L8.2 2.4 Z" fill="#ef6461" stroke="#8a6d3b" strokeWidth="0.25" />
         <text x="3.8" y="5.6" fontSize="1.5" textAnchor="middle">🏛️</text>
         <text x="3.8" y="-1.9" fontSize="1.7" textAnchor="middle" fontWeight="900" fill="#7a2d1b" stroke="#fff3d6" strokeWidth="0.3" paintOrder="stroke">TOWN HALL</text>
       </g>
-      <text x="50" y="46.6" fontSize="1.45" textAnchor="middle" fontWeight="900" fill="#12331b" stroke="#eaffea" strokeWidth="0.3" paintOrder="stroke">{CREW_MANAGER.emoji} Manager works here</text>
+      <text x="50" y="44.6" fontSize="1.45" textAnchor="middle" fontWeight="900" fill="#12331b" stroke="#eaffea" strokeWidth="0.3" paintOrder="stroke">🏛️ Town Hall · manager reports here</text>
       {/* message / report lines */}
       {town.xfers.slice(0, 20).map(x => {
         const a = town.agents.find(v => v.id === x.from);
@@ -59,10 +62,13 @@ function TownMap({ town, selectedId, selectedAreaId, onSelect, onSelectArea, onO
       {/* houses */}
       {town.agents.map(a => {
         const r = roleOf(a.roleId);
+        const home = crewHomeOf(a);
         const sel = selectedId === a.id;
         const sleeping = town.sleeping;
+        // the Manager's house is drawn a bit larger than the sub-agents' houses
+        const hs = home && home.big ? 1.38 : 1;
         return (
-          <g key={a.id} transform={`translate(${a.x - 2.4},${a.y * 0.78 + 4})`} className="house" onClick={() => onSelect(sel ? null : a.id)} style={{ cursor: 'pointer' }}>
+          <g key={a.id} transform={`translate(${a.x},${a.y * 0.78 + 6.6}) scale(${hs}) translate(-2.4,-2.6)`} className={'house' + (home && home.big ? ' house-big' : '')} data-crew={home ? home.id : undefined} onClick={() => onSelect(sel ? null : a.id)} style={{ cursor: 'pointer' }}>
             {sel && <circle cx="2.4" cy="2.6" r="3.6" fill="none" stroke="#fff" strokeWidth="0.5" strokeDasharray="0.8 0.6" />}
             {a.live && <circle cx="2.4" cy="-0.9" r="1" fill="#7ef0ff" stroke="#fff" strokeWidth="0.22" />}
             <rect x="0.4" y="1.9" width="4" height="3" rx="0.35" fill={r.wall} stroke="#5b4a2f" strokeWidth="0.22" />
@@ -91,7 +97,7 @@ function AgentDrawer({ agent, town, onClose, onRename, onSaveCfg, onRemove, onMo
         <button className="close" onClick={onClose} aria-label="Close">✕</button>
         <div className="drawer-emoji" style={{ background: r.roof }}>{agent.emoji}</div>
         <h3>{agent.name}{agent.live ? <> <span className="live-pill">{isDemo(agent) ? '🎭 demo brain' : '🤖 live AI'}</span></> : ''}</h3>
-        <p className="muted">{home ? `${home.name} (Side Hustle crew sub-agent) — ${home.duty}` : `${r.name} — ${r.blurb}`}</p>
+        <p className="muted">{home ? `${home.name} (${home.big ? 'Side Hustle crew manager' : 'Side Hustle crew sub-agent'}) — ${home.duty}` : `${r.name} — ${r.blurb}`}</p>
         <dl>
           <div><dt>Status</dt><dd>{agent.status}{agent.currentTask ? ` · ${agent.currentTask}` : ''}</dd></div>
           <div><dt>Posts / views</dt><dd>{agent.posts} posts · {fmt(agent.views)} views</dd></div>
