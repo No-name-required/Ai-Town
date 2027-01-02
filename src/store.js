@@ -163,7 +163,14 @@ function loadState() {
     ['tokensLeft', 'tokenBudget', 'tokensUsed', 'day', 'hour', 'revenue', 'goal', 'adSpent', 'adBudget', 'cardLimit', 'views', 'posts', 'shirtSales', 'autonomy'].forEach(k => {
       if (!Number.isFinite(s[k])) s[k] = freshState()[k];
     });
-    s.feed = Array.isArray(s.feed) ? s.feed.filter(f => f && typeof f.text === 'string') : [];
+    // Timestamps are real clock time now; relabel old simulated “Day N · HH:00” ones
+    s.feed = Array.isArray(s.feed) ? s.feed.filter(f => f && typeof f.text === 'string').map(f => (FAKE_STAMP.test(String(f.t || '')) ? { ...f, t: 'earlier' } : f)) : [];
+    s.ledger = Array.isArray(s.ledger) ? s.ledger.filter(x => x && typeof x.text === 'string').map(x => (FAKE_STAMP.test(String(x.stamp || '')) ? { ...x, stamp: 'earlier' } : x)) : [];
+    if (Array.isArray(s.areas)) s.areas = s.areas.map(ar => ({
+      ...ar,
+      lastReportAt: FAKE_STAMP.test(String(ar.lastReportAt || '')) ? 'earlier' : ar.lastReportAt,
+      reports: Array.isArray(ar.reports) ? ar.reports.map(r => (r && FAKE_STAMP.test(String(r.stamp || '')) ? { ...r, stamp: 'earlier' } : r)) : [],
+    }));
     s.xfers = Array.isArray(s.xfers) ? s.xfers.filter(x => x && x.from) : [];
     s.shirtsList = Array.isArray(s.shirtsList) ? s.shirtsList.filter(x => x && x.quote) : [];
     s.ledger = Array.isArray(s.ledger) ? s.ledger.filter(x => x && x.text) : [];
@@ -188,6 +195,13 @@ function loadState() {
 // house positions: cluster by area (houses on one doorstep), areas spread
 // around the Town Hall on a golden-angle spiral — everything stays inside the
 // grey dotted circle drawn on the map (centre 50,43 · radius 33.5 SVG units).
+// Real clock stamp for the feed / reports / ledger (NOT the simulated day-hour):
+// “2027-01-02 11:42” in the viewer’s local time. Sorts chronologically as text.
+const FAKE_STAMP = /^Day \d+/;
+function realStamp(ms = Date.now()) {
+  const d = new Date(ms), p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 export const MAP_CIRCLE = { cx: 50, cy: 43, r: 33.5 };
 const HOUSE_LIMIT = 28.5; // furthest a house anchor may sit from the circle centre
 // screen position of a house anchor (agent y is drawn at y * 0.78 + 8)
@@ -293,8 +307,8 @@ function placeNewAgent(t, agent) {
   const byId = new Map(laid.map(a => [a.id, a]));
   const agents = withAgent.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y } : a; });
   const text = `🏡 <b>${escapeHtmlLite(agent.name)}</b> moved into ${escapeHtmlLite(roleLabel(agent))} · ${escapeHtmlLite(target.name)}${agent.live ? ' — powered by a live AI model 🤖' : ''}.`;
-  const feed = [{ id: Date.now() + Math.random(), t: `Day ${t.day} · ${t.hour}:00`, text, kind: 'live' }, ...(t.feed || [])];
+  const feed = [{ id: Date.now() + Math.random(), at: Date.now(), t: realStamp(), text, kind: 'live' }, ...(t.feed || [])];
   return { ...t, agents, areas, feed: feed.slice(0, 60) };
 }
 
-export { LS_KEY, rand, pick, roleOf, roleLabel, crewHomeOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, relayout, addArea, placeNewAgent };
+export { LS_KEY, rand, pick, roleOf, roleLabel, crewHomeOf, realStamp, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, relayout, addArea, placeNewAgent };
