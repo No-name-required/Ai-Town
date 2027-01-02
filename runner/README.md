@@ -41,6 +41,7 @@ Host-side helper: `runner/auth.mjs` (`signHeaders`, `verifyRequest`).
 | `RUNNER_PYTHON` | `python3` | Python 3 binary |
 | `RUNNER_MEDIA_ALLOW` | empty | FFmpeg inputs: `id=https://…,id2=https://…` (see below). Empty → FFmpeg tools are not listed in the manifest |
 | `RUNNER_FFMPEG` / `RUNNER_FFPROBE` | `ffmpeg` / `ffprobe` | binaries |
+| `YOUTUBE_COOKIES` | empty | optional: YouTube cookies for `clip.youtube` downloads — Netscape `cookies.txt` text or its base64. Needed because YouTube blocks datacenter IPs with “Sign in to confirm you’re not a bot”. Written to a private temp file per job and deleted with it; never logged or returned |
 
 ## Registered jobs (M1)
 
