@@ -137,7 +137,7 @@ titleNow = '2. manifest';
   check('UNIT', 'manifest lists py.script with runtime runner-python', tool?.id === 'py.script' && tool?.runtime === 'runner-python', tool?.id);
   check('UNIT', 'script enum is exactly json_stats, csv_summary, regex_extract', JSON.stringify(tool?.inputSchema?.properties?.script?.enum) === JSON.stringify(PY_SCRIPTS) && PY_SCRIPTS.join(',') === 'json_stats,csv_summary,regex_extract', (PY_SCRIPTS || []).join(','));
   check('UNIT', 'manifest schema requires script + args (compatible with Worker validateRunnerArgs)', Array.isArray(tool?.inputSchema?.required) && tool.inputSchema.required.includes('script') && tool.inputSchema.required.includes('args') && tool.inputSchema.properties.args.type === 'object');
-  check('UNIT', 'with no allowlisted media the manifest lists py.script + clip.youtube (no FFmpeg tools)', JSON.stringify(m.tools?.map((t) => t.id)) === JSON.stringify(['py.script', 'clip.youtube']) && !mm0Has('ffmpeg'), m.tools?.map((t) => t.id).join(','));
+  check('UNIT', 'with no allowlisted media the manifest lists py.script + clip.youtube (no FFmpeg tools)', JSON.stringify(m.tools?.map((t) => t.id)) === JSON.stringify(['py.script', 'clip.youtube', 'clip.video', 'clip.audio', 'clip.dailymotion', 'clip.aloula']) && !mm0Has('ffmpeg'), m.tools?.map((t) => t.id).join(','));
   check('UNIT', 'manifest leaks no URL, secret or host path', !/https?:\/\/|secret|password|\/app|\/home/i.test(JSON.stringify(m)));
 
   // ── M2 unit: media allowlist, FFmpeg manifests, arg validation, probe summary ──
@@ -164,7 +164,7 @@ titleNow = '2. manifest';
   const mm = manifest({ mediaAllow: allow });
   const probe = mm.tools?.find((t) => t.id === FFMPEG_PROBE_TOOL_ID);
   const transcode = mm.tools?.find((t) => t.id === FFMPEG_TRANSCODE_TOOL_ID);
-  check('UNIT', 'manifest with media lists py.script + ffmpeg.probe + ffmpeg.transcode + clip.youtube', JSON.stringify(mm.tools?.map((t) => t.id)) === JSON.stringify(['py.script', 'ffmpeg.probe', 'ffmpeg.transcode', 'clip.youtube']) && !!probe && !!transcode, mm.tools?.map((t) => t.id).join(','));
+  check('UNIT', 'manifest with media lists py.script + ffmpeg.probe + ffmpeg.transcode + clip.youtube', JSON.stringify(mm.tools?.map((t) => t.id)) === JSON.stringify(['py.script', 'ffmpeg.probe', 'ffmpeg.transcode', 'clip.youtube', 'clip.video', 'clip.audio', 'clip.dailymotion', 'clip.aloula']) && !!probe && !!transcode, mm.tools?.map((t) => t.id).join(','));
   check('UNIT', 'FFmpeg tools declare runtime runner-ffmpeg, approval ask, and a Worker-compatible schema', [probe, transcode].every((t) => t?.runtime === 'runner-ffmpeg' && t?.approval === 'ask' && t?.inputSchema?.type === 'object' && Array.isArray(t?.inputSchema?.required)) && JSON.stringify(probe?.inputSchema?.required) === JSON.stringify(['media']) && JSON.stringify(transcode?.inputSchema?.required) === JSON.stringify(['media', 'preset']), JSON.stringify(probe?.inputSchema?.required));
   check('UNIT', 'ffmpeg.probe media enum contains only the allowlisted ids', JSON.stringify(probe?.inputSchema?.properties?.media?.enum) === JSON.stringify(['clip', 'tone']), JSON.stringify(probe?.inputSchema?.properties?.media?.enum));
   check('UNIT', 'ffmpeg.transcode presets are exactly mp4-720p, mp3-128k, gif-480, vertical-9x16', JSON.stringify(transcode?.inputSchema?.properties?.preset?.enum) === JSON.stringify(MEDIA_PRESET_IDS) && MEDIA_PRESET_IDS.join(',') === 'mp4-720p,mp3-128k,gif-480,vertical-9x16', MEDIA_PRESET_IDS.join(','));
@@ -186,7 +186,7 @@ titleNow = '2. manifest';
   }
   check('UNIT', 'ffmpeg.probe rejects a non-object args value', validateProbeArgs([1], allow).some((x) => x.includes('JSON object')));
   const empty = parseMediaAllow('');
-  check('UNIT', 'ffmpeg.probe with no allowlist explains that no media is configured', validateProbeArgs({ media: 'clip' }, empty).some((x) => x.includes('no media sources are configured')) && JSON.stringify(manifest({ mediaAllow: empty }).tools?.map((t) => t.id)) === JSON.stringify(['py.script', 'clip.youtube']), '');
+  check('UNIT', 'ffmpeg.probe with no allowlist explains that no media is configured', validateProbeArgs({ media: 'clip' }, empty).some((x) => x.includes('no media sources are configured')) && JSON.stringify(manifest({ mediaAllow: empty }).tools?.map((t) => t.id)) === JSON.stringify(['py.script', 'clip.youtube', 'clip.video', 'clip.audio', 'clip.dailymotion', 'clip.aloula']), '');
   const badTranscode = [
     [{ media: 'clip' }, 'Missing required field "preset"'],
     [{ preset: 'mp4-720p' }, 'Missing required field "media"'],
@@ -502,7 +502,7 @@ try {
   const bare = await startServer({ RUNNER_MEDIA_ALLOW: '' });
   try {
     const bm = await call(bare.base, 'GET', '/v1/manifest');
-    check('REAL LOCAL', 'host with no RUNNER_MEDIA_ALLOW publishes py.script + clip.youtube', bm.status === 200 && JSON.stringify(bm.json?.tools?.map((t) => t.id)) === JSON.stringify(['py.script', 'clip.youtube']), bm.json?.tools?.map((t) => t.id).join(','));
+    check('REAL LOCAL', 'host with no RUNNER_MEDIA_ALLOW publishes py.script + clip.youtube', bm.status === 200 && JSON.stringify(bm.json?.tools?.map((t) => t.id)) === JSON.stringify(['py.script', 'clip.youtube', 'clip.video', 'clip.audio', 'clip.dailymotion', 'clip.aloula']), bm.json?.tools?.map((t) => t.id).join(','));
     const bt = await runCall(bare.base, 'ffmpeg.transcode', { media: 'clip', preset: 'mp4-720p' });
     check('REAL LOCAL', 'ffmpeg.transcode on the media-less host → 400 invalid_args', bt.status === 400 && bt.json?.error === 'invalid_args' && /no media sources are configured/.test(bt.json?.message || ''), `${bt.status} ${bt.json?.message}`);
   } finally {
@@ -511,7 +511,7 @@ try {
 
   let r = await call(fbase, 'GET', '/v1/manifest');
   let mj = r.json;
-  check('REAL LOCAL', 'manifest lists py.script + ffmpeg.probe + ffmpeg.transcode + clip.youtube with the 4 valid media ids', r.status === 200 && JSON.stringify(mj?.tools?.map((t) => t.id)) === JSON.stringify(['py.script', 'ffmpeg.probe', 'ffmpeg.transcode', 'clip.youtube']) && JSON.stringify(mj.tools[1]?.inputSchema?.properties?.media?.enum) === JSON.stringify(['clip', 'tone', 'redir', 'gone']), JSON.stringify(mj?.tools?.[1]?.inputSchema?.properties?.media?.enum));
+  check('REAL LOCAL', 'manifest lists py.script + ffmpeg.probe + ffmpeg.transcode + clip.youtube with the 4 valid media ids', r.status === 200 && JSON.stringify(mj?.tools?.map((t) => t.id)) === JSON.stringify(['py.script', 'ffmpeg.probe', 'ffmpeg.transcode', 'clip.youtube', 'clip.video', 'clip.audio', 'clip.dailymotion', 'clip.aloula']) && JSON.stringify(mj.tools[1]?.inputSchema?.properties?.media?.enum) === JSON.stringify(['clip', 'tone', 'redir', 'gone']), JSON.stringify(mj?.tools?.[1]?.inputSchema?.properties?.media?.enum));
   check('REAL LOCAL', 'manifest never contains a media URL', !r.text.includes(mediaBase) && !r.text.includes('media.example') && !r.text.includes('sample.mp4'), '');
   check('REAL LOCAL', 'startup log reports the ignored insecure entry without printing URLs', /ignored 1 invalid entry/.test(ffSrv.logs()) && /media sources allowlisted: 4/.test(ffSrv.logs()) && !ffSrv.logs().includes('media.example') && !ffSrv.logs().includes('/sample.mp4'), ffSrv.logs().split('\n').filter((l) => l.includes('media')).join(' | ').slice(0, 160));
 
