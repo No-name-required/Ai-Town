@@ -378,7 +378,7 @@ const RUNNER_INFO = { httpAllowConfigured: true, httpHosts: 1, mcpServers: 0 };
 let baseTown = null; let runnerAgentId = '';
 {
   baseTown = store.freshState();
-  check('starter village is intact: 9 agents in 3 areas of 3', baseTown.agents.length === 9 && baseTown.areas.length === 3 && baseTown.areas.every((a) => a.memberIds.length === 3), `${baseTown.agents.length} agents · ${baseTown.areas.map((a) => a.memberIds.length).join('/')}`);
+  check('starter village is the crew: 3 sub-agent houses (Researcher, Editor, Poster) in Side Hustle HQ', baseTown.agents.length === 3 && baseTown.areas.length === 1 && baseTown.areas[0].memberIds.length === 3 && baseTown.agents.map((a) => a.crewId).join(',') === 'researcher,editor,poster', `${baseTown.agents.length} houses · ${baseTown.areas.map((a) => `${a.name}:${a.memberIds.length}`).join('/')}`);
   runnerAgentId = baseTown.agents[0].id;
   const withRunner = tools.setRunnerTools(baseTown, [HTTP_MANIFEST, { ...HTTP_MANIFEST, id: 'py.tool', runtime: 'runner-python' }, { ...HTTP_MANIFEST, id: 'ffmpeg.tool', runtime: 'runner-ffmpeg' }, { ...HTTP_MANIFEST, id: 'zz.tool', runtime: 'shell' }, { ...HTTP_MANIFEST, id: 'Bad Id' }], RUNNER_INFO);
   const list = tools.listTools(withRunner);
@@ -556,7 +556,30 @@ group('11. Saved village data preserved');
   const loaded = store.loadState();
   check('saved 32-villager town (12 areas, name, balance, day) reopens untouched', loaded.agents.length === 32 && loaded.areas.length === 12 && loaded.townName === 'My Old Town' && loaded.balance === 123 && loaded.day === 7 && loaded.toolLog.length === 1, `${loaded.agents.length} agents · ${loaded.areas.length} areas · ${loaded.townName}`);
   check('persisted runner catalog is stripped on load and re-fetched fresh', Array.isArray(loaded.toolRegistry.runner) && loaded.toolRegistry.runner.length === 0 && loaded.toolRegistry.runnerInfo === null, `runner=${loaded.toolRegistry.runner?.length} info=${JSON.stringify(loaded.toolRegistry.runnerInfo)}`);
-  check('no saved town → fresh 9-villager starter', (mem.clear(), store.loadState().agents.length === 9), 'fresh');
+  check('no saved town → fresh 3-house crew starter', (mem.clear(), store.loadState().agents.length === 3 && store.loadState().areas.length === 1), 'fresh');
+  // the old untouched 9-villager starter moves over to the 3 crew houses once
+  const legacyAgents = ['creator-0', 'creator-1', 'creator-2', 'writer-0', 'writer-1', 'writer-2', 'merch-0', 'merch-1', 'merch-2'].map((id) => ({ id, name: id, roleId: id.split('-')[0], areaId: null }));
+  mem.set(store.LS_KEY, JSON.stringify({ ...saved, crewHomes: undefined, agents: legacyAgents, areas: [], townName: 'Old Starter' }));
+  const migrated = store.loadState();
+  check('old 8–9 house starter save is replaced by the 3 crew houses (rest of town kept)', migrated.agents.length === 3 && migrated.agents.every((a) => a.crewId) && migrated.areas.length === 1 && migrated.areas[0].name === 'Side Hustle HQ' && migrated.townName === 'Old Starter' && migrated.balance === 123, `${migrated.agents.length} houses · ${migrated.areas.map((a) => a.name).join(',')}`);
+  // a customised old save (user-added house) is left alone
+  mem.set(store.LS_KEY, JSON.stringify({ ...saved, crewHomes: undefined, agents: [...legacyAgents.slice(0, 8), { id: 'mine-1', name: 'Mine', roleId: 'creator' }], areas: [] }));
+  check('customised old save with a user-added house is not force-migrated', store.loadState().agents.length === 9 && store.loadState().agents.some((a) => a.id === 'mine-1'), `${store.loadState().agents.length} houses`);
+  // Add Area: new empty area persists through save/load and stays on the map inside the circle
+  mem.set(store.LS_KEY, JSON.stringify(store.freshState()));
+  const fresh0 = store.loadState();
+  const added = store.addArea(fresh0, 'Ideas Yard');
+  mem.set(store.LS_KEY, JSON.stringify(added.town));
+  const reloaded = store.loadState();
+  check('Add Area creates an empty area that survives reload', reloaded.areas.length === 2 && reloaded.areas.some((ar) => ar.id === added.areaId && ar.name === 'Ideas Yard' && ar.memberIds.length === 0), `${reloaded.areas.map((ar) => `${ar.name}:${ar.memberIds.length}`).join(' / ')}`);
+  const C = store.MAP_CIRCLE;
+  const out = [];
+  const towns = [added.town, ...Array.from({ length: 6 }, (_, i) => store.addArea(added.town, 'Extra ' + i).town)];
+  towns.forEach((tw, k) => {
+    tw.agents.forEach((a) => { const d = Math.hypot(a.x - C.cx, a.y * 0.78 + 8 - C.cy); if (d > C.r - 3) out.push(`area${k + 1}/house ${a.id} d=${d.toFixed(1)}`); });
+    tw.areas.forEach((ar) => { const d = Math.hypot(ar.cx - C.cx, ar.cy - C.cy) + 7.6; if (d > C.r) out.push(`area${k + 1}/${ar.name} edge d=${d.toFixed(1)}`); });
+  });
+  check('every house and area cluster stays inside the grey dotted circle (1–7 areas)', out.length === 0, out.length ? out.slice(0, 4).join('; ') : `circle r=${C.r}`);
   delete globalThis.localStorage; delete globalThis.sessionStorage;
 }
 
