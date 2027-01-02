@@ -374,7 +374,7 @@ group('6. Worker /api/tools + /api/tools/run routes');
 // ── 7. Client gate + registry (runner tools through checkToolCall) ──────────
 group('7. Client gate — permission modes, grants, logs');
 const HTTP_MANIFEST = { id: HTTP_FETCH_ID, name: 'Fetch URL (runner)', icon: '🌐', category: 'Runner · HTTP', runtime: 'runner-http', approval: 'ask', timeoutMs: 30000, description: 'Fetch an allowlisted URL server-side.', inputSchema: { type: 'object', properties: { url: { type: 'string' }, method: { type: 'string', enum: ['GET', 'POST'] }, body: { type: 'string' } }, required: ['url'] } };
-const RUNNER_INFO = { httpAllowConfigured: true, httpHosts: 1 };
+const RUNNER_INFO = { httpAllowConfigured: true, httpHosts: 1, mcpServers: 0 };
 let baseTown = null; let runnerAgentId = '';
 {
   baseTown = store.freshState();
