@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import './index.css';
 import { ROLES, CREW_HOMES, CREW_MANAGER, TOPICS, SHIRT_QUOTES, makeAgents, buildAreas, fmt, money } from './data.js';
 import { PROVIDERS, ROLE_PERSONAS, askAgent, escapeHtml } from './brain.js';
-import { LS_KEY, rand, pick, roleOf, roleLabel, crewHomeOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, relayout, addArea, placeNewAgent } from './store.js';
+import { LS_KEY, rand, pick, roleOf, roleLabel, crewHomeOf, realStamp, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, relayout, addArea, placeNewAgent } from './store.js';
 import { Stat, TownMap, AgentDrawer, AreasPanel, AreaDrawer, HallModal, BrainPanel, AddAgentModal } from './components.jsx';
 import { ToolLibraryModal } from './tools-ui.jsx';
 import { ModelCentreModal } from './testing-ui.jsx';
@@ -135,8 +135,10 @@ function Village() {
   const selectedArea = (town.areas || []).find(a => a.id === selectedAreaId) || null;
   const areaOf = (agent) => (town.areas || []).find(ar => ar.id === (agent?.areaId || '')) || null;
 
-  function pushFeed(t, text, kind = 'info') {
-    return { id: Date.now() + Math.random(), t, text, kind };
+  // Feed entries are always stamped with the real clock (not the simulated day/hour).
+  function pushFeed(_sim, text, kind = 'info') {
+    const at = Date.now();
+    return { id: at + Math.random(), at, t: realStamp(at), text, kind };
   }
 
   // ── one simulation tick (called by the clock) ─────────────────────────────
@@ -168,7 +170,7 @@ function Village() {
       return s;
     }
 
-    const stamp = `Day ${s.day} · ${s.hour}:00`;
+    const stamp = realStamp();
     const spendTokens = (n, agent) => {
       const used = Math.min(n, Math.max(s.tokensLeft, 0));
       s.tokensLeft -= used; s.tokensUsed += used;
@@ -377,7 +379,7 @@ function Village() {
           if (!me) return prev;
           me.status = 'working'; me.lastOutput = clean; me.tokens += used;
           me.currentTask = clean.length > 64 ? clean.slice(0, 64) + '…' : clean;
-          const stamp = `Day ${s.day} · ${s.hour}:00`;
+          const stamp = realStamp();
           const emoji = roleOf(me.roleId).emoji;
           s.feed.unshift(pushFeed(stamp, `${emoji} <b>${escapeHtml(me.name)}</b> ${isDemo(me) ? '(demo brain)' : '(live AI)'} said: “${escapeHtml(clean)}”`, 'live'));
           if (me.roleId === 'merch') {
@@ -509,7 +511,7 @@ function Village() {
   }
   function fileReport(areaId, leader, note, liveReport) {
     const t = townRef.current;
-    const stamp = `Day ${t.day} · ${t.hour}:00`;
+    const stamp = realStamp();
     setTown(prev => {
       const areas = prev.areas.map(x => x.id === areaId
         ? { ...x, note, lastReportAt: stamp, reports: [{ id: Date.now() + Math.random(), from: leader.id, fromName: leader.name, text: note, stamp, live: !!liveReport, demo: !!liveReport && isDemo(leader) }, ...(x.reports || [])].slice(0, 20) }
@@ -634,7 +636,7 @@ function Village() {
   // through checkToolCall() and lands in town.toolLog.
   async function runToolCall({ agentId, toolId, args, approved = false }) {
     const t = townRef.current;
-    const stamp = `Day ${t.day} · ${t.hour}:00`;
+    const stamp = realStamp();
     const gate = checkToolCall(t, { agentId, toolId, args, approved });
     const base = {
       agentId: gate.agent?.id || agentId || '', agentName: gate.agent?.name || 'Unknown agent',
