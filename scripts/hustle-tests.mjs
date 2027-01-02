@@ -866,6 +866,20 @@ t('clip job: manifest fits the Worker host rules (clip prefix, runner-clip runti
   assert.equal(ClipJob.CLIP_SPEC.width, 720); assert.equal(ClipJob.CLIP_SPEC.height, 1280);
   assert.equal(ClipJob.CLIP_SPEC.maxBytes, 12 * 1024 * 1024);
 });
+t('clip job: YOUTUBE_COOKIES accepts Netscape text or base64 and rejects junk (never logged)', () => {
+  const nc = ClipJob.normalizeCookies;
+  assert.equal(nc(''), ''); assert.equal(nc(undefined), ''); assert.equal(nc('hello world'), '');
+  assert.equal(nc('a=b; c=d'), '', 'plain cookie header is not a Netscape file');
+  const line = '.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tsecret-value';
+  const raw = nc(line);
+  assert.ok(raw.startsWith('# Netscape HTTP Cookie File\n') && raw.includes('\tSID\tsecret-value'));
+  const b64 = Buffer.from(line, 'utf8').toString('base64');
+  assert.equal(nc(b64), raw, 'base64 form decodes to the same cookie file');
+  assert.equal(nc(`"${b64}"`), raw, 'quotes are stripped');
+  assert.equal(nc('# Netscape HTTP Cookie File\n' + line + '\n'), raw, 'already-normalised text unchanged');
+  assert.ok(!JSON.stringify(ClipJob.clipManifest()).includes('secret-value'));
+});
+
 t('clip job: host keeps rejecting unknown ids and the reply cap covers a 12 MB clip', () => {
   assert.equal(Host.HOST_TOOL_ID_RE.test('clip.runscript'), true); // id shape only; the host's fixed catalogue decides
   assert.equal(Host.HOST_TOOL_ID_RE.test('shell.exec'), false);
