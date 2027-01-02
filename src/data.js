@@ -55,14 +55,16 @@ export function makeAgents(counts = STARTER_ROLE_COUNTS) {
 }
 
 // ── Side Hustle crew houses ─────────────────────────────────────────────────
-// The dashboard village is the Side Hustle crew's home: one house per sub-agent
-// (three sub-agents → three houses). The Manager works from the Town Hall.
+// The dashboard village is the Side Hustle crew's home: one house per crew
+// member — the Manager (a bigger house) plus three sub-agents. The sub-agents
+// report to the Manager, and the Manager reports to the Town Hall.
 export const CREW_HOMES = [
+  { id: 'manager',    name: 'Manager',    emoji: '🧭', roleId: 'manager',  roof: '#ef6461', wall: '#ffecec', big: true, duty: 'Runs the queue, checks the sub-agents’ work and reports to the Town Hall' },
   { id: 'researcher', name: 'Researcher', emoji: '🔎', roleId: 'research', roof: '#ff8fab', wall: '#fff0f4', duty: 'Finds Creative-Commons Qur’an recitation videos on YouTube' },
   { id: 'editor',     name: 'Editor',     emoji: '✂️', roleId: 'creator',  roof: '#5aa9e6', wall: '#eaf6ff', duty: 'Cuts a 30–60 s vertical 9:16 clip from the chosen video' },
   { id: 'poster',     name: 'Poster',     emoji: '📤', roleId: 'ads',      roof: '#ff9f45', wall: '#fff4e8', duty: 'Schedules the clip on TikTok, Instagram and Pinterest via Buffer' },
 ];
-export const CREW_MANAGER = { id: 'manager', name: 'Manager', emoji: '🧭', duty: 'Runs the queue and decides what happens next — works from the Town Hall' };
+export const CREW_MANAGER = { id: 'manager', name: 'Manager', emoji: '🧭', duty: 'Runs the queue, gets reports from the sub-agents and reports to the Town Hall' };
 export const CREW_AREA = { id: 'area-crew', name: 'Side Hustle HQ', task: 'Research, clip and post Qur’an recitation videos' };
 // The old 3-role starter village (9 villagers) — used only to recognise an
 // untouched old save so it can move over to the crew houses.
@@ -80,7 +82,7 @@ export function makeCrewAgents() {
 export function makeCrewArea() {
   return {
     id: CREW_AREA.id, name: CREW_AREA.name, task: CREW_AREA.task,
-    memberIds: CREW_HOMES.map(h => `crew-${h.id}`), leaderId: 'crew-researcher',
+    memberIds: CREW_HOMES.map(h => `crew-${h.id}`), leaderId: 'crew-manager',
     note: '', reports: [], lastReportAt: null, cx: 50, cy: 46,
   };
 }
