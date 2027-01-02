@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import './index.css';
-import { ROLES, TOPICS, SHIRT_QUOTES, makeAgents, buildAreas, fmt, money } from './data.js';
+import { ROLES, CREW_HOMES, CREW_MANAGER, TOPICS, SHIRT_QUOTES, makeAgents, buildAreas, fmt, money } from './data.js';
 import { PROVIDERS, ROLE_PERSONAS, askAgent, escapeHtml } from './brain.js';
-import { LS_KEY, rand, pick, roleOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, placeNewAgent } from './store.js';
+import { LS_KEY, rand, pick, roleOf, roleLabel, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, relayout, addArea, placeNewAgent } from './store.js';
 import { Stat, TownMap, AgentDrawer, AreasPanel, AreaDrawer, HallModal, BrainPanel, AddAgentModal } from './components.jsx';
 import { ToolLibraryModal } from './tools-ui.jsx';
 import { ModelCentreModal } from './testing-ui.jsx';
@@ -188,10 +188,12 @@ function Village() {
     // 2) Writer drafts, Creator posts — more views if agents are autonomous & skilled
     const writer = pick(mine('writer'));
     const creator = pick(mine('creator')) || pick(s.agents);
-    if (writer && creator && creator !== writer) {
-      writer.status = 'working'; writer.currentTask = `Drafting hook for “${topic.t}”`;
+    if (creator && (!writer || creator !== writer)) {
+      if (writer) {
+        writer.status = 'working'; writer.currentTask = `Drafting hook for “${topic.t}”`;
+        spendTokens(Math.round(rand(600, 1800)), writer);
+      }
       creator.status = 'working'; creator.currentTask = `Posting: ${topic.t}`;
-      spendTokens(Math.round(rand(600, 1800)), writer);
       spendTokens(Math.round(rand(900, 2600)), creator);
 
       const viral = Math.random() < 0.12;
@@ -549,34 +551,41 @@ function Village() {
   function shuffleAreas() {
     setTown(prev => {
       const { areas, agentArea } = buildAreas(prev.agents, null);
-      const agents = prev.agents.map(a => ({ ...a, areaId: agentArea[a.id] || null }));
-      const laid = layout(agents.map(a => ({ ...a })), areas);
-      const byId = new Map(laid.map(a => [a.id, a]));
-      return { ...prev, areas, agents: prev.agents.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y, areaId: p.areaId } : a; }) };
+      // keep user-made areas that have no houses yet
+      const empties = (prev.areas || []).filter(ar => !(ar.memberIds || []).length);
+      const withAreas = prev.agents.map(a => ({ ...a, areaId: agentArea[a.id] || null }));
+      return relayout({ ...prev, areas: [...areas, ...empties], agents: withAreas });
     });
     say('Areas reshuffled — new neighbours, new tasks.');
   }
 
+  // ── “Add Area” — a new empty area inside the dotted circle ────────────────
+  function handleAddArea() {
+    const res = addArea(townRef.current, 'New Area');
+    setTown(res.town);
+    setSelectedAreaId(res.areaId);
+    say('＋ New area added inside the circle — rename it, set a task, and move a house in.');
+  }
+
   // ── delete a house (agent) or an area — always confirmed first ─────────────
-  // Deleting a house removes that villager and frees their slot; deleting an
-  // area removes the area together with its houses. Nothing else is touched.
+  // Deleting a house removes just that house (its area stays, even if empty);
+  // deleting an area moves its houses to the first remaining area — houses are
+  // never deleted along with an area, and the last area can't be deleted.
   function deleteAgentById(agentId) {
     const t = townRef.current;
     const agent = (t.agents || []).find(a => a.id === agentId);
     if (!agent) return;
-    if (!window.confirm(`Delete ${agent.name}’s house? They move out of the village.`)) return;
+    if (!window.confirm(`Delete ${roleLabel(agent)}’s house? It is removed from the village.`)) return;
     setTown(prev => {
       const agentsRaw = prev.agents.filter(a => a.id !== agentId);
       const areas = (prev.areas || []).map(ar => {
         const memberIds = (ar.memberIds || []).filter(id => id !== agentId);
         return { ...ar, memberIds, leaderId: memberIds.includes(ar.leaderId) ? ar.leaderId : (memberIds[0] || null) };
-      }).filter(ar => ar.memberIds.length);
-      agentsRaw.forEach(a => { if (!areas.some(ar => ar.memberIds.includes(a.id)) && areas.length) areas[areas.length - 1].memberIds.push(a.id); });
-      const laid = layout(agentsRaw.map(a => ({ ...a, areaId: (areas.find(ar => ar.memberIds.includes(a.id)) || {}).id })), areas);
-      return { ...prev, agents: laid, areas: areas.map(ar => ({ ...ar, cx: laid.find(a => a.id === ar.memberIds[0])?.x, cy: laid.find(a => a.id === ar.memberIds[0])?.y })) };
+      });
+      return relayout({ ...prev, areas, agents: agentsRaw });
     });
     setSelectedId(prev => (prev === agentId ? null : prev));
-    say(`🗑 ${agent.name}’s house was deleted — they moved out of the village.`);
+    say(`🗑 ${roleLabel(agent)}’s house was deleted.`);
   }
 
   function deleteAreaById(areaId) {
@@ -584,19 +593,24 @@ function Village() {
     const area = (t.areas || []).find(a => a.id === areaId);
     if (!area) return;
     const memberIds = area.memberIds || [];
-    if (!window.confirm(`Delete the area “${area.name}” and its ${memberIds.length} house${memberIds.length === 1 ? '' : 's'}? This cannot be undone.`)) return;
+    const remaining = (t.areas || []).filter(ar => ar.id !== areaId);
+    if (!remaining.length) { say('Keep at least one area — a village needs somewhere for its houses.'); return; }
+    const host = remaining[0];
+    const msg = memberIds.length
+      ? `Delete the area “${area.name}”? Its ${memberIds.length} house${memberIds.length === 1 ? '' : 's'} move to “${host.name}”.`
+      : `Delete the empty area “${area.name}”?`;
+    if (!window.confirm(msg)) return;
     setTown(prev => {
-      const gone = new Set(memberIds);
-      prev.agents.forEach(a => { if (a.areaId === areaId) gone.add(a.id); });
-      const areas = (prev.areas || []).filter(ar => ar.id !== areaId);
-      const agentsRaw = prev.agents.filter(a => !gone.has(a.id));
-      const laid = layout(agentsRaw.map(a => ({ ...a })), areas);
-      const byId = new Map(laid.map(a => [a.id, a]));
-      const agents = agentsRaw.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y, areaId: p.areaId } : a; });
-      return { ...prev, agents, areas };
+      const gone = new Set(prev.areas.find(ar => ar.id === areaId)?.memberIds || []);
+      const areas = (prev.areas || []).filter(ar => ar.id !== areaId).map(ar => {
+        if (ar.id !== host.id || !gone.size) return ar;
+        const merged = [...new Set([...(ar.memberIds || []), ...gone])];
+        return { ...ar, memberIds: merged, leaderId: merged.includes(ar.leaderId) ? ar.leaderId : (merged[0] || null) };
+      });
+      const agents = prev.agents.map(a => (gone.has(a.id) || a.areaId === areaId ? { ...a, areaId: host.id } : a));
+      return relayout({ ...prev, areas, agents });
     });
     setSelectedAreaId(prev => (prev === areaId ? null : prev));
-    setSelectedId(prev => (memberIds.includes(prev) ? null : prev));
     say(`🗑 Area “${area.name}” was deleted.`);
   }
 
@@ -764,14 +778,15 @@ function Village() {
       <main className="layout">
         <section className="map-panel panel">
           <div className="panel-head">
-            <h2>The village · grouped into areas</h2>
-            <span className="hint">Click a house to meet its agent · click the Town Hall 🏛️ for reports · lines = agents messaging</span>
+            <h2>The village · crew houses inside the dotted circle</h2>
+            <span className="hint">One house per Side Hustle sub-agent · click a house to meet them · click the Town Hall 🏛️ for reports</span>
           </div>
           <TownMap town={town} selectedId={selectedId} selectedAreaId={selectedAreaId} onSelect={(id) => { setSelectedId(id); }} onSelectArea={setSelectedAreaId} onOpenHall={() => setShowHall(true)} />
           <div className="legend">
-            {ROLES.map(r => <span key={r.id}><i style={{ background: r.roof }} />{r.name}</span>)}
+            {CREW_HOMES.map(h => <span key={h.id}><i style={{ background: h.roof }} />{h.emoji} {h.name}</span>)}
+            <span><i style={{ background: '#ef6461' }} />{CREW_MANAGER.emoji} Manager (Town Hall)</span>
           </div>
-          <AreasPanel town={town} selectedAreaId={selectedAreaId} onSelectArea={setSelectedAreaId} onSelectAgent={setSelectedId} onSetTask={setAreaTask} onSetLeader={setAreaLeader} onSetName={setAreaName} onReport={reportArea} reporting={reporting} onShuffle={shuffleAreas} onDeleteArea={deleteAreaById} />
+          <AreasPanel town={town} selectedAreaId={selectedAreaId} onSelectArea={setSelectedAreaId} onSelectAgent={setSelectedId} onSetTask={setAreaTask} onSetLeader={setAreaLeader} onSetName={setAreaName} onReport={reportArea} reporting={reporting} onShuffle={shuffleAreas} onDeleteArea={deleteAreaById} onAddArea={handleAddArea} />
         </section>
 
         <aside className="side">
@@ -814,14 +829,14 @@ function Village() {
 
       <section className="bottom-grid">
         <div className="panel">
-          <div className="panel-head"><h2>🧑‍🤝‍🧑 Villagers ({town.agents.length})</h2></div>
+          <div className="panel-head"><h2>🏠 Houses ({town.agents.length})</h2><span className="hint">Side Hustle crew sub-agents · {CREW_MANAGER.emoji} Manager works from the Town Hall</span></div>
           <div className="agent-list">
             {town.agents.map(a => (
               <div key={a.id} style={{ display: 'flex', gap: 6, alignItems: 'stretch', minWidth: 0 }}>
                 <button className={`agent-chip ${selectedId === a.id ? 'on' : ''}`} style={{ flex: 1, minWidth: 0 }} onClick={() => setSelectedId(a.id)}>
                   <span className={`dot dot-${a.status}`} />
-                  <span className="chip-name">{a.name}{a.live ? ' 🤖' : ''}</span>
-                  <span className="chip-role" style={{ color: roleOf(a.roleId).roof }}>{roleOf(a.roleId).name}</span>
+                  <span className="chip-name">{a.emoji} {a.name}{a.live ? ' 🤖' : ''}</span>
+                  <span className="chip-role" style={{ color: roleOf(a.roleId).roof }}>{roleLabel(a)}</span>
                   <span className="chip-task">{a.currentTask || '—'}</span>
                 </button>
                 <button type="button" className="btn ghost small danger" title={`Delete ${a.name}’s house`} aria-label={`Delete ${a.name}’s house`} data-delete-agent={a.id} onClick={() => deleteAgentById(a.id)} style={{ flex: '0 0 auto' }}>🗑</button>
@@ -851,7 +866,7 @@ function Village() {
         </div>
       </section>
 
-      <p className="sim-note">Simulated villagers run free in your browser. Houses with 🤖 + a cyan dot are powered by a real model you connected — their own words appear in the feed, and any failed call falls back to the simulated villager. Keys go straight from your browser to the provider you chose (this tab only, unless you tick “Remember”). Your town saves automatically on this device.</p>
+      <p className="sim-note">The village shows the Side Hustle crew’s three sub-agent houses (Researcher, Editor, Poster); the Manager works from the Town Hall. Crew houses run free in your browser. Houses with 🤖 + a cyan dot are powered by a real model you connected — their own words appear in the feed, and any failed call falls back to the simulated villager. Keys go straight from your browser to the provider you chose (this tab only, unless you tick “Remember”). Your town saves automatically on this device.</p>
 
       {selectedArea && (
         <AreaDrawer area={selectedArea} town={town} onClose={() => setSelectedAreaId(null)}
@@ -875,21 +890,15 @@ function Village() {
             const current = (t.areas || []).find(ar => (ar.memberIds || []).includes(selected.id));
             if (current && current.id === areaId) return t;
             const target = (t.areas || []).find(ar => ar.id === areaId);
-            // keep every area at 2–3 houses: never let a move push an area past 3
-            if (!target || (target.memberIds || []).length >= 3) {
-              setTimeout(() => say('That area already has 3 houses — the limit is 2–3 per area.'), 0);
-              return t;
-            }
+            if (!target) return t;
             const areas = (t.areas || []).map(ar => {
               let memberIds = (ar.memberIds || []).filter(id => id !== selected.id);
               if (ar.id === areaId) memberIds = [...memberIds, selected.id];
               const leaderId = memberIds.includes(ar.leaderId) ? ar.leaderId : (memberIds[0] || null);
               return { ...ar, memberIds, leaderId };
-            }).filter(ar => ar.memberIds.length);
+            });
             const agents = t.agents.map(a => a.id === selected.id ? { ...a, areaId } : a);
-            const laid = layout(agents.map(a => ({ ...a })), areas);
-            const byId = new Map(laid.map(a => [a.id, a]));
-            return { ...t, areas, agents: agents.map(a => { const p = byId.get(a.id); return p ? { ...a, x: p.x, y: p.y } : a; }) };
+            return relayout({ ...t, areas, agents });
           })}
           onRemove={() => deleteAgentById(selected.id)}
         />
