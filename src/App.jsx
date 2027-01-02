@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import './index.css';
 import { ROLES, CREW_HOMES, CREW_MANAGER, TOPICS, SHIRT_QUOTES, makeAgents, buildAreas, fmt, money } from './data.js';
 import { PROVIDERS, ROLE_PERSONAS, askAgent, escapeHtml } from './brain.js';
-import { LS_KEY, rand, pick, roleOf, roleLabel, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, relayout, addArea, placeNewAgent } from './store.js';
+import { LS_KEY, rand, pick, roleOf, roleLabel, crewHomeOf, brainReady, isDemo, escapeHtmlLite, firstName, normAgents, normAreas, freshState, loadState, layout, relayout, addArea, placeNewAgent } from './store.js';
 import { Stat, TownMap, AgentDrawer, AreasPanel, AreaDrawer, HallModal, BrainPanel, AddAgentModal } from './components.jsx';
 import { ToolLibraryModal } from './tools-ui.jsx';
 import { ModelCentreModal } from './testing-ui.jsx';
@@ -10,6 +10,13 @@ import { ChannelStudioModal } from './channel-ui.jsx';
 import { HustleModal } from './hustle-ui.jsx';
 import { MAX_RUNS } from './bench.js';
 import { runAgentTask, applyRuntimeChanges, makeMockAgentCallChat, resetBudgets } from './agent-runtime.js';
+
+// Reports travel up the chain: when an area's leader is the Manager house, the
+// other houses in that area report to the Manager first, then the Manager to the Hall.
+function reportChain(leader, members) {
+  const isMgr = !!(crewHomeOf(leader) && crewHomeOf(leader).big);
+  return isMgr ? members.filter(m => m.id !== leader.id) : [];
+}
 import { gatewayChat } from './gateway.js';
 import {
   checkToolCall, executeToolCall, makeLogEntry, previewResult, appendToolLog, addPendingCall, removePendingCall,
@@ -319,7 +326,11 @@ function Village() {
           leader.status = 'messaging';
           leader.currentTask = `Reported to Town Hall (${ar.name})`;
           spendTokens(Math.round(rand(200, 600)), leader);
-          s.xfers.unshift({ id: Date.now() + Math.random(), from: leader.id, to: '__hall__', at: Date.now() });
+          const now = Date.now();
+          const chain = reportChain(leader, members);
+          chain.forEach((m, i) => s.xfers.unshift({ id: now + Math.random() + i, from: m.id, to: leader.id, at: now }));
+          s.xfers.unshift({ id: now + Math.random(), from: leader.id, to: '__hall__', at: now });
+          if (chain.length) addFeed(`📨 <b>${chain.map(m => escapeHtmlLite(firstName(m.name))).join(', ')}</b> reported to ${leader.emoji} <b>${escapeHtmlLite(leader.name)}</b>, who passed it on to the Town Hall.`, 'report');
           addFeed(`🏛️ <b>${leader.name}</b> (${ar.name}) reported to the Town Hall: “${escapeHtmlLite(note)}”`, 'report');
         }
       }
@@ -507,7 +518,11 @@ function Village() {
       const agents = prev.agents.map(a => a.id === leader.id ? { ...a, status: 'messaging', currentTask: `Reported to Town Hall (${arName})`, lastOutput: note } : a);
       const feed = [...prev.feed];
       feed.unshift(pushFeed(stamp, `🏛️ <b>${escapeHtml(leader.name)}</b> (${escapeHtml(arName)})${liveReport ? (isDemo(leader) ? ' · 🎭 demo-brain report' : ' · 🤖 live-AI report') : ''} reported to the Town Hall: “${escapeHtml(note)}”`, 'report'));
-      const xfers = [{ id: Date.now() + Math.random(), from: leader.id, to: '__hall__', at: Date.now() }, ...prev.xfers].slice(0, 40);
+      const members = (prev.areas.find(x => x.id === areaId)?.memberIds || []).map(id => prev.agents.find(a => a.id === id)).filter(Boolean);
+      const up = reportChain(leader, members);
+      const now = Date.now();
+      if (up.length) feed.unshift(pushFeed(stamp, `📨 <b>${up.map(m => escapeHtmlLite(firstName(m.name))).join(', ')}</b> checked in with ${leader.emoji} <b>${escapeHtmlLite(leader.name)}</b>, who passed it on to the Town Hall.`, 'report'));
+      const xfers = [...up.map((m, i) => ({ id: now + Math.random() + i, from: m.id, to: leader.id, at: now })), { id: now + Math.random(), from: leader.id, to: '__hall__', at: now }, ...prev.xfers].slice(0, 40);
       return { ...prev, areas, agents, feed: feed.slice(0, 60), xfers };
     });
   }
@@ -779,12 +794,12 @@ function Village() {
         <section className="map-panel panel">
           <div className="panel-head">
             <h2>The village · crew houses inside the dotted circle</h2>
-            <span className="hint">One house per Side Hustle sub-agent · click a house to meet them · click the Town Hall 🏛️ for reports</span>
+            <span className="hint">One house per crew member — the Manager’s house is bigger · sub-agents report to the Manager, the Manager reports to the Town Hall · click the Town Hall 🏛️ for reports</span>
           </div>
           <TownMap town={town} selectedId={selectedId} selectedAreaId={selectedAreaId} onSelect={(id) => { setSelectedId(id); }} onSelectArea={setSelectedAreaId} onOpenHall={() => setShowHall(true)} />
           <div className="legend">
-            {CREW_HOMES.map(h => <span key={h.id}><i style={{ background: h.roof }} />{h.emoji} {h.name}</span>)}
-            <span><i style={{ background: '#ef6461' }} />{CREW_MANAGER.emoji} Manager (Town Hall)</span>
+            {CREW_HOMES.map(h => <span key={h.id}><i style={{ background: h.roof }} />{h.emoji} {h.name}{h.big ? ' (bigger house)' : ''}</span>)}
+            <span><i style={{ background: '#fffaf0', border: '1px solid #8a6d3b' }} />🏛️ Town Hall (Manager reports here)</span>
           </div>
           <AreasPanel town={town} selectedAreaId={selectedAreaId} onSelectArea={setSelectedAreaId} onSelectAgent={setSelectedId} onSetTask={setAreaTask} onSetLeader={setAreaLeader} onSetName={setAreaName} onReport={reportArea} reporting={reporting} onShuffle={shuffleAreas} onDeleteArea={deleteAreaById} onAddArea={handleAddArea} />
         </section>
@@ -829,7 +844,7 @@ function Village() {
 
       <section className="bottom-grid">
         <div className="panel">
-          <div className="panel-head"><h2>🏠 Houses ({town.agents.length})</h2><span className="hint">Side Hustle crew sub-agents · {CREW_MANAGER.emoji} Manager works from the Town Hall</span></div>
+          <div className="panel-head"><h2>🏠 Houses ({town.agents.length})</h2><span className="hint">Side Hustle crew · sub-agents report to the {CREW_MANAGER.emoji} Manager, the Manager reports to the Town Hall</span></div>
           <div className="agent-list">
             {town.agents.map(a => (
               <div key={a.id} style={{ display: 'flex', gap: 6, alignItems: 'stretch', minWidth: 0 }}>
@@ -866,7 +881,7 @@ function Village() {
         </div>
       </section>
 
-      <p className="sim-note">The village shows the Side Hustle crew’s three sub-agent houses (Researcher, Editor, Poster); the Manager works from the Town Hall. Crew houses run free in your browser. Houses with 🤖 + a cyan dot are powered by a real model you connected — their own words appear in the feed, and any failed call falls back to the simulated villager. Keys go straight from your browser to the provider you chose (this tab only, unless you tick “Remember”). Your town saves automatically on this device.</p>
+      <p className="sim-note">The village shows the Side Hustle crew’s four houses — 🧭 Manager (the bigger house), 🔎 Researcher, ✂️ Editor and 📤 Poster. Sub-agents report to the Manager, and the Manager reports to the Town Hall. Crew houses run free in your browser. Houses with 🤖 + a cyan dot are powered by a real model you connected — their own words appear in the feed, and any failed call falls back to the simulated villager. Keys go straight from your browser to the provider you chose (this tab only, unless you tick “Remember”). Your town saves automatically on this device.</p>
 
       {selectedArea && (
         <AreaDrawer area={selectedArea} town={town} onClose={() => setSelectedAreaId(null)}
